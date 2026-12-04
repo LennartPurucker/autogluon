@@ -5,6 +5,8 @@ from typing import Type
 
 import pytest
 
+from autogluon.common.utils.resource_utils import ResourceManager
+from autogluon.core.constants import AG_ARGS, AG_ARGS_ENSEMBLE
 from autogluon.core.models import (
     AbstractModel,
     DummyModel,
@@ -49,6 +51,7 @@ from autogluon.tabular.models import (
     XTModel,
 )
 from autogluon.tabular.registry import ModelRegistry, ag_model_registry
+from autogluon.tabular.trainer.model_presets.presets import clean_model_cfg
 
 EXPECTED_MODEL_KEYS = {
     RFModel: "RF",
@@ -249,6 +252,50 @@ def test_model_cls_declares_vary_seed_across_folds(model_cls: Type[AbstractModel
         f"predicts in context."
     )
     assert vary_seed_across_folds is (model_cls not in EXPECTED_ONE_SEED_PER_BAG)
+
+
+@pytest.mark.parametrize(
+    "model_cls",
+    REGISTERED_MODEL_CLS_LST,
+    ids=[c.__name__ for c in REGISTERED_MODEL_CLS_LST],
+)  # noqa
+def test_model_cls_ag_spec(model_cls: Type[AbstractModel], monkeypatch):
+    """
+    `get_ag_spec` states for every registered model what AutoGluon reads when it builds and fits a model of the
+    class: the config the trainer derives from the class, and the resources, limits and tags of a model.
+    """
+    spec = model_cls.get_ag_spec()
+    assert spec.key == EXPECTED_MODEL_KEYS[model_cls]
+    assert spec.name == EXPECTED_MODEL_NAMES[model_cls]
+    assert spec.priority == EXPECTED_MODEL_PRIORITY[model_cls]
+    if model_cls in EXPECTED_NO_VARY_SEED_DECLARATION:
+        assert spec.seed_per_child is None
+    else:
+        assert spec.seed_per_child is (model_cls not in EXPECTED_ONE_SEED_PER_BAG)
+
+    model_cfg = clean_model_cfg({}, model_type=model_cls)
+    assert spec.problem_types == tuple(model_cfg[AG_ARGS]["problem_types"])
+    assert spec.parallel_folds is (
+        model_cfg[AG_ARGS_ENSEMBLE].get("fold_fitting_strategy", "auto") != "sequential_local"
+    )
+    assert spec.refit_folds == model_cfg[AG_ARGS_ENSEMBLE].get("refit_folds", False)
+
+    model = model_cls(path="", name="model")
+    assert spec.seed_param == model.seed_name
+    params_aux = model._get_params_aux()
+    for limit in ["max_rows", "max_features", "max_cells", "max_classes"]:
+        assert getattr(spec, limit) == params_aux.get(limit), limit
+    assert spec.can_refit_full is model._get_tags()["can_refit_full"]
+
+    # The resource defaults, for a model that leaves their computation to AbstractModel.
+    monkeypatch.setattr(
+        ResourceManager, "get_cpu_count", lambda only_physical_cores=False: 4 if only_physical_cores else 8
+    )
+    monkeypatch.setattr(ResourceManager, "get_gpu_count_torch", lambda cuda_only=False: 64)
+    if model_cls._get_default_resources is AbstractModel._get_default_resources:
+        assert model._get_default_resources() == (4 if spec.physical_cores_only else 8, spec.gpus)
+    if model_cls.get_minimum_resources is AbstractModel.get_minimum_resources:
+        assert model.get_minimum_resources(is_gpu_available=True).get("num_gpus", 0) == spec.min_gpus
 
 
 def verify_registry(model_cls: Type[AbstractModel], model_registry: ModelRegistry):

@@ -68,6 +68,7 @@ from ...utils.time import sample_df_for_time_func, time_func
 from . import _tensor_pickle
 from ._auxiliary_params import AuxiliaryParams, ParamsAuxDict
 from ._class_settings import ClassSettings
+from ._model_spec import ModelSpec, apply_model_spec, resolve_model_spec
 from ._mutation_deprecated_dict import ParamsDict
 from ._tags import _DEFAULT_CLASS_TAGS, _DEFAULT_TAGS
 from .model_trial import model_trial, skip_hpo
@@ -280,6 +281,16 @@ class AbstractModel(ModelBase, Tunable):
 
     default_random_seed: int | None = 0
 
+    ag_spec: ClassVar[ModelSpec | None] = None
+    """What the class states about itself, as one :class:`ModelSpec`, or None.
+
+    A class that sets it states there what it would otherwise spread over ``ag_key``, ``ag_name``,
+    ``ag_priority``, ``seed_name``, ``_supported_problem_types``, the resource defaults, the size limits in
+    ``_default_auxiliary_params_extra``, the bag options in ``_default_ag_args_ensemble_extra`` and the
+    ``can_refit_full`` tag. The facts are written to those places when the class is defined, and a class
+    that states one of them a second way with another value is refused. A class without a spec states
+    them one by one, as before. Read the facts of either kind of class with :meth:`get_ag_spec`."""
+
     class_settings_cls: ClassVar[type[ClassSettings] | None] = None
     """The :class:`ClassSettings` dataclass this class declares for knobs shared by every model of
     the class in the process, or None. A subclass inherits its base's declaration and, unless
@@ -292,6 +303,47 @@ class AbstractModel(ModelBase, Tunable):
     the declaring base's. ``model_class_settings={"<ag_key>": {...}}`` then reaches that one
     wrapper only. A subclass without an ``ag_key`` of its own shares the nearest registered
     ancestor's instance, or owns one itself when there is none."""
+
+    def __init_subclass__(cls, **kwargs) -> None:
+        super().__init_subclass__(**kwargs)
+        spec = cls.__dict__.get("ag_spec")
+        if spec is not None:
+            apply_model_spec(cls, spec)
+
+    @classmethod
+    def get_ag_spec(cls) -> ModelSpec:
+        """What this class states about itself, whether through ``ag_spec`` or one fact at a time.
+
+        The spec holds what AutoGluon reads for a model of this class: the class attributes, the
+        defaults of ``ag_args_ensemble`` and of the auxiliary parameters, and the tags. A tag and an
+        auxiliary parameter can be stated through an instance method, so the class is built once with
+        default arguments to read them.
+
+        Raises ``TypeError`` when a class with ``ag_spec`` states one of its facts a second time with
+        another value through an override of a method.
+        """
+        return resolve_model_spec(cls)
+
+    def _get_tags(self) -> dict:
+        tags = super()._get_tags()
+        if type(self).ag_spec is None:
+            return tags
+        # `can_refit_full` is the tag a class can state in `ag_spec`. As for every tag, the statement of
+        # the most derived class decides: a spec, or a `_more_tags` that names the tag.
+        for klass in type(self).__mro__:
+            spec = klass.__dict__.get("ag_spec")
+            stated = klass._more_tags(self).get("can_refit_full") if "_more_tags" in klass.__dict__ else None
+            if spec is not None:
+                if stated is not None and stated != spec.can_refit_full:
+                    raise TypeError(
+                        f"{klass.__name__} states `can_refit_full` twice with different values: `ag_spec` says "
+                        f"{spec.can_refit_full!r} and `_more_tags` says {stated!r}. State it once, in `ag_spec`."
+                    )
+                tags["can_refit_full"] = spec.can_refit_full
+                break
+            if stated is not None:
+                break
+        return tags
 
     @classmethod
     def _class_settings_owner(cls) -> type | None:

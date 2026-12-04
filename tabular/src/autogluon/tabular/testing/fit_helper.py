@@ -540,6 +540,8 @@ class FitHelper:
         """
             )
         FitHelper._verify_auxiliary_param_keys(model_cls=model_cls)
+        # Fails for a model that states a fact in `ag_spec` and again, with another value, through a method.
+        model_cls.get_ag_spec()
         supported_problem_types = model_cls.supported_problem_types()
         if supported_problem_types is None:
             raise AssertionError(
