@@ -1538,7 +1538,12 @@ class AbstractModel(ModelBase, Tunable):
                     torch_cudnn_deterministic_og = torch.backends.cudnn.deterministic
         features_in = list(self.features) if self.features is not None else None
         try:
-            out = self._fit(**kwargs)
+            bound_metrics = self._bind_metrics_to_validation_rows(**kwargs)
+            try:
+                out = self._fit(**kwargs)
+            finally:
+                for metric in bound_metrics:
+                    metric.unbind()
             if out is None:
                 out = self
             out._check_features_not_mutated(features_in=features_in)
@@ -1576,6 +1581,28 @@ class AbstractModel(ModelBase, Tunable):
 
     def _uses_group_key(self) -> bool:
         return self.uses_group_key
+
+    def _bind_metrics_to_validation_rows(self, X_val=None, y_val=None, **kwargs) -> list[Scorer]:
+        """
+        Bind the metrics that need the rows they score (`Scorer.needs_rows`) to the validation rows of the fit.
+
+        A training loop calls `eval_metric` or `stopping_metric` with the validation labels as a plain array.
+        Bound to the validation rows, such a metric finds the rows of these calls. Returns the bound metrics,
+        which `fit` unbinds after `_fit`, so no saved model holds rows.
+        """
+        if X_val is None or y_val is None:
+            return []
+        metrics = {
+            id(metric): metric
+            for metric in (self.eval_metric, self.stopping_metric)
+            if getattr(metric, "needs_rows", False)
+        }
+        if not metrics:
+            return []
+        labels = y_val if isinstance(y_val, pd.Series) else pd.Series(np.asarray(y_val), index=X_val.index)
+        for metric in metrics.values():
+            metric.bind(labels)
+        return list(metrics.values())
 
     # FIXME: Simply log a message that the model is being skipped instead of logging a traceback.
     def validate_fit_args(self, X: pd.DataFrame, feature_metadata: FeatureMetadata | None = None, **kwargs):

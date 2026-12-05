@@ -5612,10 +5612,10 @@ class AbstractTabularTrainer(AbstractTrainer[AbstractModel]):
         if self.has_val:
             X_val = self.load_X_val()
             y_val_probs = self.predict_proba(X_val, model_name_og)
-            y_val = self.load_y_val().to_numpy()
+            y_val = self.load_y_val()
         else:  # bagged mode
             y_val_probs = self.get_model_oof(model_name_og)
-            y_val = self.load_y().to_numpy()
+            y_val = self.load_y()
             # Rows no fold validated carry NaN (see `BaggedEnsembleModel._predict_proba_oof`), and
             # temperature scaling would return NaN if they were included. Scoring masks the same
             # rows out (`score_with_oof`), so calibrating on the covered rows keeps the two
@@ -5630,6 +5630,9 @@ class AbstractTabularTrainer(AbstractTrainer[AbstractModel]):
                 )
                 y_val_probs = y_val_probs[covered]
                 y_val = y_val[covered]
+        # A metric that needs the rows it scores finds them by the index of the labels.
+        y_val_scored = y_val if self.eval_metric.needs_rows else y_val.to_numpy()
+        y_val = y_val.to_numpy()
 
         y_val_probs_og = y_val_probs
         if self.problem_type == BINARY:
@@ -5645,7 +5648,9 @@ class AbstractTabularTrainer(AbstractTrainer[AbstractModel]):
             model.conformalize = conformalize
             model.save()
         elif method == "logistic":
-            self._calibrate_model_logistic(model=model, y_val_probs=y_val_probs_og, y_val=y_val)
+            self._calibrate_model_logistic(
+                model=model, y_val_probs=y_val_probs_og, y_val=y_val, y_val_scored=y_val_scored
+            )
         else:
             logger.log(15, f"Temperature scaling term being tuned for model: {model_name}")
             temp_scalar = tune_temperature_scaling(
@@ -5664,11 +5669,15 @@ class AbstractTabularTrainer(AbstractTrainer[AbstractModel]):
                 )
             else:
                 # Check that scaling improves performance for the target metric
-                score_without_temp = self.score_with_y_pred_proba(y=y_val, y_pred_proba=y_val_probs_og, weights=None)
+                score_without_temp = self.score_with_y_pred_proba(
+                    y=y_val_scored, y_pred_proba=y_val_probs_og, weights=None
+                )
                 scaled_y_val_probs = apply_temperature_scaling(
                     y_val_probs, temp_scalar, problem_type=self.problem_type, transform_binary_proba=False
                 )
-                score_with_temp = self.score_with_y_pred_proba(y=y_val, y_pred_proba=scaled_y_val_probs, weights=None)
+                score_with_temp = self.score_with_y_pred_proba(
+                    y=y_val_scored, y_pred_proba=scaled_y_val_probs, weights=None
+                )
 
                 if score_with_temp > score_without_temp:
                     logger.log(15, f"Temperature term found is: {temp_scalar}")
@@ -5677,11 +5686,14 @@ class AbstractTabularTrainer(AbstractTrainer[AbstractModel]):
                 else:
                     logger.log(15, "Temperature did not improve performance, skipping calibration.")
 
-    def _calibrate_model_logistic(self, model: AbstractModel, y_val_probs: np.ndarray, y_val: np.ndarray):
+    def _calibrate_model_logistic(
+        self, model: AbstractModel, y_val_probs: np.ndarray, y_val: np.ndarray, y_val_scored=None
+    ):
         """Fit a `LogisticCalibrator` on `model`'s validation predictions and keep it if it improves the score.
 
         The calibrator is judged on 10-fold out-of-fold calibrated probabilities: evaluated on the rows
         it was fit on, a calibrator with one weight per class pair nearly always looks better.
+        `y_val_scored` is `y_val` as the eval metric takes it, with its index when the metric needs the rows.
         """
         from autogluon.core.calibrate.logistic_calibration import LogisticCalibrator, cross_val_calibrated_proba
 
@@ -5690,8 +5702,10 @@ class AbstractTabularTrainer(AbstractTrainer[AbstractModel]):
             return
         logger.log(15, f"Logistic calibration being fit for model: {model.name}")
         y_val_probs_oof = cross_val_calibrated_proba(y_val_probs, y_val, problem_type=self.problem_type)
-        score_without = self.score_with_y_pred_proba(y=y_val, y_pred_proba=y_val_probs, weights=None)
-        score_with = self.score_with_y_pred_proba(y=y_val, y_pred_proba=y_val_probs_oof, weights=None)
+        if y_val_scored is None:
+            y_val_scored = y_val
+        score_without = self.score_with_y_pred_proba(y=y_val_scored, y_pred_proba=y_val_probs, weights=None)
+        score_with = self.score_with_y_pred_proba(y=y_val_scored, y_pred_proba=y_val_probs_oof, weights=None)
         if score_with > score_without:
             logger.log(
                 15,

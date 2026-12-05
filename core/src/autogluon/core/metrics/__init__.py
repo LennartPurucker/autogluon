@@ -5,6 +5,7 @@ from abc import ABCMeta, abstractmethod
 from functools import partial
 
 import numpy as np
+import pandas as pd
 import scipy
 import scipy.stats
 import sklearn.metrics
@@ -51,6 +52,10 @@ class Scorer(object, metaclass=ABCMeta):
         If True, indicates that the metric requires a positive label specified via the `pos_label` argument.
         Example metrics that require `pos_label`: ["f1", "precision", "recall"]
         Currently this is used for unit testing purposes and does not impact the Scorer object.
+    needs_rows : bool, default = False
+        If True, the metric reads more of the rows it scores than their labels and predictions, for example a weight or a group
+        per row that it looks up in data of its own. `score_func` is then called as `score_func(y_true, y_pred, rows=rows, **kwargs)`,
+        where `rows` is the index of the scored rows (see `rows_of`). A call that cannot tell its rows raises.
     """
 
     def __init__(
@@ -62,6 +67,7 @@ class Scorer(object, metaclass=ABCMeta):
         kwargs: dict = None,
         *,
         needs_pos_label: bool = False,
+        needs_rows: bool = False,
     ):
         self.name = name
         if kwargs is None:
@@ -73,6 +79,8 @@ class Scorer(object, metaclass=ABCMeta):
             raise ValueError(f"sign must be one of [1, -1], but was instead {sign}")
         self._sign = sign
         self._needs_pos_label = needs_pos_label
+        self._needs_rows = needs_rows
+        self._bound: pd.Series | None = None
         self.alias = set()
 
     def __call__(self, y_true, y_pred, sample_weight=None, **kwargs) -> float:
@@ -145,6 +153,8 @@ class Scorer(object, metaclass=ABCMeta):
         return self.convert_score_to_original(self._optimum)
 
     def _score(self, y_true, y_pred, **kwargs) -> float:
+        if self.needs_rows:
+            kwargs["rows"] = self.rows_of(y_true)
         y_true, y_pred, kwargs = self._preprocess(y_true=y_true, y_pred=y_pred, **kwargs)
         return self._sign * self._score_func(y_true, y_pred, **kwargs)
 
@@ -232,6 +242,73 @@ class Scorer(object, metaclass=ABCMeta):
         this can lead to exceptions or incorrect output.
         """
         return self._needs_pos_label
+
+    @property
+    def needs_rows(self) -> bool:
+        """
+        If True, the metric needs to know which rows it scores, because it reads more of them than their labels and predictions.
+        `AbstractModel.fit` binds such a metric to the validation rows for the length of the fit (see `bind`),
+        and `compute_metric` does not retry it without sample weights when a call raises.
+        """
+        return getattr(self, "_needs_rows", False)
+
+    def bind(self, y_true: pd.Series) -> None:
+        """
+        Bind the scorer to the rows of `y_true`, for calls whose labels carry no index.
+
+        A training loop calls its metric with the validation labels as a plain array, in validation order.
+        While the scorer is bound, such a call is scored on the rows of `y_true`, after a check that its labels
+        are the labels of these rows. `AbstractModel.fit` binds a scorer that `needs_rows` to the validation
+        rows before `_fit` and unbinds it afterwards. A pickled or copied scorer is not bound.
+        """
+        self._bound = y_true
+
+    def unbind(self) -> None:
+        """Forget the rows the scorer is bound to."""
+        self._bound = None
+
+    def rows_of(self, y_true) -> pd.Index:
+        """
+        The index of the rows a call with the labels `y_true` scores.
+
+        This is the index of `y_true` when it is a pandas Series, and the rows the scorer is bound to otherwise.
+        Raises a ValueError when `y_true` carries no index and the scorer is not bound, or when `y_true` is not
+        the labels of the bound rows in their order: a caller that subsets, reorders or transforms its
+        validation rows would otherwise be scored on other rows.
+        """
+        if isinstance(y_true, pd.Series):
+            return y_true.index
+        bound = getattr(self, "_bound", None)
+        if bound is None:
+            raise ValueError(
+                f"{self.name}: called with labels that carry no row index while the scorer is bound to no rows. "
+                "Pass the labels as a pandas Series, or call from inside a model fit with validation data."
+            )
+        labels, bound_labels = np.asarray(y_true), bound.to_numpy()
+        if labels.shape != bound_labels.shape:
+            raise ValueError(
+                f"{self.name}: called with {len(labels)} labels that carry no row index while the scorer is "
+                f"bound to {len(bound_labels)} rows."
+            )
+        if np.issubdtype(labels.dtype, np.number) and np.issubdtype(bound_labels.dtype, np.number):
+            same = np.allclose(
+                labels.astype(np.float64), bound_labels.astype(np.float64), rtol=1e-5, atol=1e-8, equal_nan=True
+            )
+        else:
+            same = np.array_equal(labels, bound_labels)
+        if not same:
+            raise ValueError(
+                f"{self.name}: the labels of a call are not those of the {len(bound_labels)} rows the scorer is "
+                "bound to. A model that reorders or transforms its validation rows cannot use this metric in its fit."
+            )
+        return bound.index
+
+    def __getstate__(self) -> dict:
+        # the rows a scorer is bound to belong to one fit: they are not saved with a model
+        state = self.__dict__.copy()
+        if state.get("_bound") is not None:
+            state["_bound"] = None
+        return state
 
     score = __call__
 
@@ -452,6 +529,7 @@ def make_scorer(
     needs_threshold: bool = False,
     needs_quantile: bool = False,
     needs_pos_label: bool = False,
+    needs_rows: bool = False,
     metric_kwargs: dict = None,
     **kwargs,
 ) -> Scorer:
@@ -513,6 +591,13 @@ def make_scorer(
         This only works for binary classification.
         Examples: ["f1", "precision", "recall"]
 
+    needs_rows : bool, default=False
+        Whether score_func reads more of the rows it scores than their labels and predictions, for example a weight or a group
+        per row that it looks up in data of its own. It is then called as ``score_func(y, y_pred, rows=rows, **kwargs)``,
+        where ``rows`` is the index of the scored rows: the index of ``y`` when it is a pandas Series, and otherwise the validation rows
+        of the model fit the call comes from. The index of a row is its index in the training data passed to ``fit``.
+        A call that cannot tell its rows raises, and such a metric is never retried without sample weights.
+
     metric_kwargs : dict
         Additional parameters to be passed to score_func, merged with kwargs if both are present.
         metric_kwargs keys will override kwargs keys if keys are shared between them.
@@ -560,6 +645,7 @@ def make_scorer(
         sign=sign,
         kwargs=kwargs,
         needs_pos_label=needs_pos_label,
+        needs_rows=needs_rows,
     )
 
     if isinstance(needs_pred, bool) and needs_pred != scorer.needs_pred:

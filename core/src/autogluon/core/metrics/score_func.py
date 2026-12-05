@@ -97,6 +97,10 @@ def compute_metric(
         )
     if not weight_evaluation:
         return func(y, predictions, **kwargs)
+    if getattr(metric, "needs_rows", False):
+        # Such a metric raises when it cannot tell the rows of a call. A retry without weights would hide that
+        # behind a warning about sample weights, so its errors are raised.
+        return func(y, predictions, sample_weight=weights, **kwargs)
     try:
         weighted_metric = func(y, predictions, sample_weight=weights, **kwargs)
     except (ValueError, TypeError, KeyError):

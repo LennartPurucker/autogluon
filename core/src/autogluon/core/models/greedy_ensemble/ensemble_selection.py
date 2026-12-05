@@ -93,7 +93,9 @@ class EnsembleSelection(AbstractWeightedEnsemble):
     # TODO: Consider having a removal stage, remove each model and see if score is affected, if improves or not effected, remove it.
     def _fit(self, predictions: List[np.ndarray], labels: np.ndarray, time_limit=None, sample_weight=None):
         ensemble_size = self.ensemble_size
-        if isinstance(labels, pd.Series):
+        # a metric that needs the rows it scores finds them by the index of the labels
+        keeps_index = isinstance(labels, pd.Series) and getattr(self.metric, "needs_rows", False)
+        if isinstance(labels, pd.Series) and not keeps_index:
             labels = labels.values
         self.num_input_models_ = len(predictions)
         ensemble = []
@@ -105,7 +107,7 @@ class EnsembleSelection(AbstractWeightedEnsemble):
         if self.subsample_size is not None and self.subsample_size < num_samples_total:
             logger.log(15, f"Subsampling to {self.subsample_size} samples to speedup ensemble selection...")
             subsample_indices = self.random_state.choice(num_samples_total, self.subsample_size, replace=False)
-            labels = labels[subsample_indices]
+            labels = labels.iloc[subsample_indices] if keeps_index else labels[subsample_indices]
             # rebuild rather than assign into `predictions`, which would mutate the caller's list
             predictions = [pred[subsample_indices] for pred in predictions]
 
