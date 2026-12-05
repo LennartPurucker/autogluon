@@ -19,6 +19,32 @@ from .warning_filter import warning_filter
 logger = logging.getLogger(__name__)
 
 
+def unvalidated_rows(custom_splits: list[tuple[np.ndarray, np.ndarray]]) -> np.ndarray:
+    """
+    Positional indices of the rows that `custom_splits` train on and never validate.
+
+    A bagged model has no out-of-fold prediction for these rows. Its validation score and a weighted ensemble
+    leave them out, but a stacker model would be fit on them without the predictions of its base models.
+    Forward-chaining splits leave their earliest block unvalidated.
+
+    Parameters
+    ----------
+    custom_splits : list[tuple[np.ndarray, np.ndarray]]
+        The (train indices, validation indices) pairs of a bagged model, as passed to `CVSplitter`.
+
+    Returns
+    -------
+    np.ndarray
+        The sorted indices that are in the train indices of a split and in the validation indices of none.
+        Empty if every row is validated, and empty for splits that are not pairs, which `CVSplitter.split` rejects.
+    """
+    if len(custom_splits) == 0 or any(len(split) != 2 for split in custom_splits):
+        return np.array([], dtype=int)
+    train = np.concatenate([np.asarray(train_idx).ravel() for train_idx, _ in custom_splits])
+    validated = np.concatenate([np.asarray(val_idx).ravel() for _, val_idx in custom_splits])
+    return np.setdiff1d(train, validated)
+
+
 # TODO: Add binned stratification support for regression in train/val split (non CV)
 class CVSplitter:
     def __init__(

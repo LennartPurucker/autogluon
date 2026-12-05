@@ -909,6 +909,38 @@ class AbstractTabularTrainer(AbstractTrainer[AbstractModel]):
 
         return core_models, aux_models
 
+    def _assert_base_models_validate_all_rows(self, X_stack: pd.DataFrame, base_model_names: list[str], level: int):
+        """Refuse to fit a stack layer on rows its base models have no out-of-fold prediction for.
+
+        A bagged model emits NaN for a row that none of its folds validated (see
+        `BaggedEnsembleModel._predict_proba_oof`). The weighted ensemble is fit and scored without those rows,
+        but a stacker model would be fit on them with missing values in place of every base model prediction,
+        and its validation score would cover rows it has no real features for.
+
+        `TabularPredictor.fit` refuses the combination up front for a `validation_structure` and for
+        `custom_splits` in `ag_args_ensemble`. This check covers what reaches the trainer another way:
+        `custom_splits` of a single model in `hyperparameters`, and a later `fit_extra` on base models
+        that were fit with such splits.
+        """
+        uncovered_rows = pd.Series(False, index=X_stack.index)
+        incomplete = []
+        for model in base_model_names or []:
+            columns, _ = self._get_stack_column_names(models=[model])
+            columns = [column for column in columns if column in X_stack.columns]
+            missing = X_stack[columns].isna().any(axis=1)
+            if missing.any():
+                incomplete.append(model)
+                uncovered_rows |= missing
+        if not incomplete:
+            return
+        raise ValueError(
+            f"Cannot fit stack level {level}: {int(uncovered_rows.sum())} of {len(X_stack)} rows have no "
+            f"out-of-fold prediction from the base models {incomplete}, so a stacker model would have no real "
+            f"features for those rows. The validation splits of these models (`custom_splits`, or a "
+            f"`validation_structure` with a splitter or `temporal_forward_only=True`) leave rows unvalidated. "
+            f"Set num_stack_levels=0 and dynamic_stacking=False, or use splits that validate every row."
+        )
+
     def _resolve_custom_splits(self, ag_args_ensemble: dict | None, X) -> dict | None:
         """Keep every model in this predictor on the same validation partition.
 
@@ -1060,6 +1092,8 @@ class AbstractTabularTrainer(AbstractTrainer[AbstractModel]):
         )
 
         X_init = self.get_inputs_to_stacker(X, base_models=base_model_names, fit=True)
+        if level > 1 and not refit_full:
+            self._assert_base_models_validate_all_rows(X_init, base_model_names=base_model_names, level=level)
         feature_metadata = self.get_feature_metadata(use_orig_features=True, base_models=base_model_names)
         if X_val is not None:
             X_val = self.get_inputs_to_stacker(X_val, base_models=base_model_names, fit=False, use_val_cache=True)

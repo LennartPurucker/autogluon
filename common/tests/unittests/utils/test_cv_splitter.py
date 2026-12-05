@@ -4,7 +4,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from autogluon.common.utils.cv_splitter import CVSplitter
+from autogluon.common.utils.cv_splitter import CVSplitter, unvalidated_rows
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -219,3 +219,47 @@ class TestCustomSplitsDataFrameIndex:
         result = cv.split(X, y)
         _, test_pos = result[0]
         assert X.iloc[test_pos].index.tolist() == ["row_0", "row_1", "row_2"]
+
+
+# ---------------------------------------------------------------------------
+# unvalidated_rows – the rows custom splits train on and never validate
+# ---------------------------------------------------------------------------
+
+
+class TestUnvalidatedRows:
+    def test_k_fold_validates_every_row(self):
+        assert unvalidated_rows(_two_fold_splits(10)).tolist() == []
+
+    def test_forward_chaining_leaves_the_earliest_block(self):
+        splits = [
+            (np.arange(0, 4), np.arange(4, 6)),
+            (np.arange(0, 6), np.arange(6, 8)),
+            (np.arange(0, 8), np.arange(8, 10)),
+        ]
+        assert unvalidated_rows(splits).tolist() == [0, 1, 2, 3]
+
+    def test_single_pair_leaves_its_train_rows(self):
+        assert unvalidated_rows([(np.arange(0, 7), np.arange(7, 10))]).tolist() == [0, 1, 2, 3, 4, 5, 6]
+
+    def test_a_row_validated_in_one_repeat_is_validated(self):
+        # the first repeat never validates row 0, the second does
+        splits = [
+            (np.array([0, 1]), np.array([2, 3])),
+            (np.array([0, 3]), np.array([1, 2])),
+            (np.array([1, 2]), np.array([0, 3])),
+            (np.array([2, 3]), np.array([0, 1])),
+        ]
+        assert unvalidated_rows(splits).tolist() == []
+
+    def test_a_row_in_no_split_is_not_reported(self):
+        # row 4 is neither fit nor validated: no model is trained on it
+        splits = [(np.array([0, 1]), np.array([2, 3])), (np.array([2, 3]), np.array([0, 1]))]
+        assert unvalidated_rows(splits).tolist() == []
+
+    def test_lists_are_accepted(self):
+        assert unvalidated_rows([([0, 1, 2], [3]), ([0, 1, 3], [2])]).tolist() == [0, 1]
+
+    @pytest.mark.parametrize("splits", [[], [(np.arange(3),)], [(np.arange(3), np.arange(3, 5), np.arange(5, 6))]])
+    def test_splits_that_are_not_pairs_report_nothing(self, splits):
+        """`CVSplitter.split` rejects these with its own message, so this function does not raise first."""
+        assert unvalidated_rows(splits).tolist() == []

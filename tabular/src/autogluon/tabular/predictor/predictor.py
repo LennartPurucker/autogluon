@@ -18,7 +18,7 @@ from packaging import version
 from autogluon.common import FeatureMetadata, TabularDataset
 from autogluon.common.loaders import load_json
 from autogluon.common.savers import save_json
-from autogluon.common.utils.cv_splitter import CVSplitter
+from autogluon.common.utils.cv_splitter import CVSplitter, unvalidated_rows
 from autogluon.common.utils.decorators import apply_presets
 from autogluon.common.utils.file_utils import get_directory_size, get_directory_size_per_file
 from autogluon.common.utils.hyperparameter_utils import (
@@ -1870,20 +1870,32 @@ class TabularPredictor:
             kwargs["validation_folds_time_reserve"], validation_folds=validation_folds
         )
 
-        if validation_structure is not None and validation_structure.splitter is not None:
+        # Which splits the bagged models are fit with decides whether stacking is possible. Explicit
+        # `custom_splits` come first: the learner fills in the splits of a `validation_structure`
+        # only where the user passed none.
+        fit_ag_args_ensemble = (core_kwargs or {}).get("ag_args_ensemble", ag_args_ensemble) or {}
+        user_custom_splits = fit_ag_args_ensemble.get("custom_splits", None)
+        gap_source = None
+        if user_custom_splits is not None:
+            # Same property, a third way to reach it: forward-chaining splits passed as
+            # `custom_splits` validate only some of the rows they train on.
+            if len(unvalidated_rows(user_custom_splits)) > 0:
+                gap_source = "`custom_splits`"
+        elif validation_structure is not None and validation_structure.splitter is not None:
             # A splitter can leave rows unvalidated exactly as forward-chaining does -- a
             # `TimeSeriesSplit` never validates its earliest block -- so the same restriction
             # applies, keyed on the property rather than on which field produced it. Determined by
             # asking the splitter: `KFold` covers every row and stacks fine, so refusing every
             # splitter would be wrong. The raw frame is close enough for a yes/no answer, since
             # cleaning only removes rows.
-            structure_leaves_gaps = (
+            if (
                 len(validation_structure.uncovered_rows(train_data.drop(columns=[self.label]), train_data[self.label]))
                 > 0
-            )
-        else:
-            structure_leaves_gaps = validation_structure is not None and validation_structure.temporal_forward_only
-        if structure_leaves_gaps:
+            ):
+                gap_source = "`validation_structure.splitter`"
+        elif validation_structure is not None and validation_structure.temporal_forward_only:
+            gap_source = "`validation_structure.temporal_forward_only=True`"
+        if gap_source is not None:
             # Forward-chaining leaves the earliest time block unvalidated, so those rows have no
             # out-of-fold prediction. A bagged model leaves them at the OOF accumulator's initial
             # value, which reads downstream as a prediction of 0 rather than as missing. Validation
@@ -1902,18 +1914,17 @@ class TabularPredictor:
             if dynamic_stacking:
                 unsupported.append("dynamic_stacking=True")
             if unsupported:
-                source = (
-                    "`validation_structure.splitter`"
-                    if validation_structure.splitter is not None
-                    else "`validation_structure.temporal_forward_only=True`"
+                alternative = (
+                    "pass splits that validate every row they train on"
+                    if user_custom_splits is not None
+                    else "use a validation scheme that validates every row "
+                    "(the default leave-one-block-out temporal splits, or a splitter such as KFold)"
                 )
                 raise ValueError(
-                    f"{source} leaves some rows without out-of-fold predictions, which cannot be "
+                    f"{gap_source} leaves some rows without out-of-fold predictions, which cannot be "
                     f"combined with {', '.join(unsupported)}: a higher stacking layer would have no "
                     f"real features for those rows. Set num_stack_levels=0 and "
-                    f"dynamic_stacking=False, or use a validation scheme that validates every row "
-                    f"(the default leave-one-block-out temporal splits, or a splitter such as "
-                    f"KFold)."
+                    f"dynamic_stacking=False, or {alternative}."
                 )
         if auto_stack:
             logger.log(
