@@ -110,6 +110,10 @@ class TabFMModel(AbstractTorchModel):
         # The estimator runs wherever its network lives.
         self.model.model.to(device)
 
+    @classmethod
+    def _class_tags(cls) -> dict:
+        return {"supports_sample_weight": False}
+
     def _more_tags(self) -> dict:
         return {"can_refit_full": True}
 

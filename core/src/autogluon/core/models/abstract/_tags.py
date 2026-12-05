@@ -37,4 +37,10 @@ _DEFAULT_CLASS_TAGS = {
     # For large datasets, it is much faster to get a memory estimate using this technique rather than having to first initialize the model
     # For example, going from 15s -> 0.1s, approximately a 100x speedup.
     "can_estimate_memory_usage_static": False,
+    # Whether the model uses `sample_weight` when it fits.
+    #  True: the weights reach the fit of the model, or of the models it wraps.
+    #  False: the model fits as if every row had the same weight. `ag.sample_weight_fallback` decides what
+    #  happens when such a model is given weights: they are ignored, the fit rows are resampled by them, or the fit raises.
+    #  None: not declared. The weights are passed to `_fit` and no fallback applies.
+    "supports_sample_weight": None,
 }

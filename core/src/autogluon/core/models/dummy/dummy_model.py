@@ -49,3 +49,7 @@ class DummyModel(AbstractModel):
         else:
             self.model = model_cls()
         self.model.fit(X=X, y=y)
+
+    @classmethod
+    def _class_tags(cls) -> dict:
+        return {"supports_sample_weight": False}

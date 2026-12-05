@@ -172,12 +172,6 @@ class MultiModalPredictorModel(AbstractModel):
         else:
             enable_progress_bar = True
         num_gpus = kwargs.get("num_gpus", None)
-        if sample_weight is not None:  # TODO: support
-            logger.log(
-                15,
-                "sample_weight not yet supported for MultiModalPredictorModel, "
-                "this model will ignore them in training.",
-            )
 
         # Need to deep copy to avoid altering outer context
         X = X.copy()
@@ -305,4 +299,4 @@ class MultiModalPredictorModel(AbstractModel):
 
     @classmethod
     def _class_tags(cls):
-        return {"handles_text": True}
+        return {"handles_text": True, "supports_sample_weight": False}

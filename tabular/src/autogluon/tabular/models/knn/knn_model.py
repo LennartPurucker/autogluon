@@ -89,8 +89,6 @@ class KNNModel(AbstractModel):
         params = self._get_model_params()
         if "n_jobs" not in params:
             params["n_jobs"] = num_cpus
-        if sample_weight is not None:  # TODO: support
-            logger.log(15, "sample_weight not yet supported for KNNModel, this model will ignore them in training.")
 
         num_rows_max = len(X)
         # FIXME: v0.1 Must store final num rows for refit_full or else will use everything! Worst case refit_full could train far longer than the original model.
@@ -279,6 +277,10 @@ class KNNModel(AbstractModel):
             "num_cpus": 32,
             "num_gpus": 0,
         }
+
+    @classmethod
+    def _class_tags(cls) -> dict:
+        return {"supports_sample_weight": False}
 
     def _more_tags(self):
         return {

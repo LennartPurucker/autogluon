@@ -297,6 +297,10 @@ class TabDPTModel(AbstractTorchModel):
         X = self._label_encode_categoricals(X, preserve_missing=True)
         return X.to_numpy()
 
+    @classmethod
+    def _class_tags(cls) -> dict:
+        return {"supports_sample_weight": False}
+
     def _more_tags(self) -> dict:
         return {"can_refit_full": True}
 

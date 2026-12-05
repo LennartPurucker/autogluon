@@ -128,6 +128,10 @@ class EBMModel(AbstractModel):
     def _get_default_searchspace(self):
         return get_default_searchspace(problem_type=self.problem_type, num_classes=self.num_classes)
 
+    @classmethod
+    def _class_tags(cls) -> dict:
+        return {"supports_sample_weight": True}
+
     def _more_tags(self) -> dict:
         """EBMs support refit full."""
         return {"can_refit_full": True}

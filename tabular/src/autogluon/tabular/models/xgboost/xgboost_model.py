@@ -396,6 +396,7 @@ class XGBoostModel(AbstractModel):
     def _class_tags(cls):
         return {
             "supports_learning_curves": True,
+            "supports_sample_weight": True,
         }
 
     def _more_tags(self):

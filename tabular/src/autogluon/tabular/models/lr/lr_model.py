@@ -361,6 +361,10 @@ class LinearModel(AbstractModel):
         # no GPU support
         return {"num_gpus": 0}
 
+    @classmethod
+    def _class_tags(cls) -> dict:
+        return {"supports_sample_weight": True}
+
     def _more_tags(self):
         # `can_refit_full=True` because validation data isn't used during fit.
         return {"can_refit_full": True}

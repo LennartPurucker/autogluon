@@ -360,6 +360,10 @@ class TabPFNMixModel(AbstractModel):
     def _ag_params(self) -> set:
         return {"max_classes", "max_rows", "sample_rows", "sample_rows_val"}
 
+    @classmethod
+    def _class_tags(cls) -> dict:
+        return {"supports_sample_weight": False}
+
     def _more_tags(self) -> dict:
         tags = {"can_refit_full": True}
         return tags

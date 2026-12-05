@@ -145,6 +145,24 @@ class AuxiliaryParams:
     concluded with, so values learned during fit (such as an early-stopped iteration count) are
     kept unless named here. Ignored by a model that is never refit."""
 
+    sample_weight_fallback: str = field(default="ignore", metadata=_WRAPPER_ONLY)
+    """What happens when `fit` is given `sample_weight` and the model declares the class tag
+    `supports_sample_weight=False`.
+
+    One of:
+
+    * ``"ignore"`` (default): the model fits as if every row had the same weight.
+    * ``"resample"``: the model fits on rows repeated in proportion to their weight and gets no weights
+      (see `autogluon.core.utils.sample_weight.resample_positions_by_weight`). The number of fit rows
+      does not grow, rows of equal weight are left as they are, and the validation data is not touched.
+      The repeated rows are a copy, so the fit holds a second frame of at most the size of its data.
+      A model that splits its own holdout from the fit rows can get copies of one row on both sides.
+      A bag does not take the out-of-fold predictions from such a model (`use_child_oof`) and fits folds.
+    * ``"raise"``: the fit raises a ``ValueError``.
+
+    The choice is recorded as ``sample_weight_fallback`` in the model's fit metadata. Ignored by a model
+    that supports sample weights or does not declare the tag, and when no weights are given."""
+
     drop_unique: bool = field(default=True, metadata=_WRAPPER_ONLY)
     """Whether to drop features that have only 1 unique value."""
     save_pretrained_weights: bool = field(default=False, metadata=_WRAPPER_ONLY)

@@ -173,6 +173,9 @@ To solely use custom data preprocessing and automatically apply your custom tran
 
 You can specify the `sample_weight` and `weight_evaluation` [arguments](../../api/autogluon.tabular.TabularPredictor.rst) when initializing a `TabularPredictor`.
 
+LightGBM, CatBoost, XGBoost, random forest, extra trees, the linear model and EBM use the weights when they fit.
+The other models are fit without them by default. To fit those models on rows repeated in proportion to their weight, pass `ag_args_fit={"sample_weight_fallback": "resample"}` to `fit`.
+
 ## How does missing value imputation work in AutoGluon?
 
 AutoGluon does not perform generic missing value imputation, instead it sends the missing values to each model,

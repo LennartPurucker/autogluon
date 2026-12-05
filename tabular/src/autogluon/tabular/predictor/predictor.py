@@ -166,6 +166,9 @@ class TabularPredictor:
         Sample weights should be non-negative (and cannot be nan), with larger values indicating which rows are more important than others.
         If you want your usage of sample weights to match results obtained outside of this Predictor, then ensure sample weights for your training (or tuning) data sum to the number of rows in the training (or tuning) data.
         You may also specify two special strings: 'auto_weight' (automatically choose a weighting strategy based on the data) or 'balance_weight' (equally weight classes in classification, no effect in regression). If specifying your own sample_weight column, make sure its name does not match these special strings.
+        A model that cannot use sample weights (class tag `supports_sample_weight=False`) is fit without them by default.
+        Pass `ag_args_fit={"sample_weight_fallback": "resample"}` to `fit` to fit such models on rows repeated in
+        proportion to their weight, or `"raise"` to make their fit fail.
     weight_evaluation : bool, default = False
         Only considered when `sample_weight` column is not None. Determines whether sample weights should be taken into account when computing evaluation metrics on validation/test data.
         If True, then weighted metrics will be reported based on the sample weights provided in the specified `sample_weight` (in which case `sample_weight` column must also be present in test data).

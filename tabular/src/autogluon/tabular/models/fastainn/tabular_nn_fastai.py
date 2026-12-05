@@ -282,11 +282,6 @@ class NNFastAiTabularModel(AbstractModel):
 
         torch.set_num_threads(num_cpus)
         start_time = time.time()
-        if sample_weight is not None:  # TODO: support
-            logger.log(
-                15,
-                "sample_weight not yet supported for NNFastAiTabularModel, this model will ignore them in training.",
-            )
 
         params = self._get_model_params()
         self._num_cpus_infer = params.pop("_num_cpus_infer", 1)
@@ -696,6 +691,7 @@ class NNFastAiTabularModel(AbstractModel):
         return {
             "reset_torch_threads": True,
             "reset_torch_cudnn_deterministic": True,
+            "supports_sample_weight": False,
         }
 
     def _more_tags(self):

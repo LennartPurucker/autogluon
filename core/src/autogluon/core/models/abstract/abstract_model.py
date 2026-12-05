@@ -63,6 +63,7 @@ from ...utils.exceptions import (
     TimeLimitExceeded,
 )
 from ...utils.loaders import load_json, load_pkl
+from ...utils.sample_weight import resample_positions_by_weight
 from ...utils.savers import save_json, save_pkl
 from ...utils.time import sample_df_for_time_func, time_func
 from . import _tensor_pickle
@@ -78,6 +79,9 @@ logger.addFilter(dup_filter)
 
 #: Placeholder ``ag_key`` values of intermediate model bases that are not registered themselves.
 _UNREGISTERED_AG_KEYS: frozenset[str | None] = frozenset({None, "", "NOTSET"})
+
+#: Valid values of ``ag.sample_weight_fallback``, see :class:`AuxiliaryParams`.
+_SAMPLE_WEIGHT_FALLBACKS: tuple[str, ...] = ("ignore", "resample", "raise")
 
 
 class Taggable(ABC):
@@ -579,6 +583,12 @@ class AbstractModel(ModelBase, Tunable):
             num_cpus = self.params_aux["num_cpus"]
             if num_cpus is not None and not isinstance(num_cpus, int):
                 raise TypeError(f"`num_cpus` must be an int or None. Found: {type(num_cpus)} | Value: {num_cpus}")
+        sample_weight_fallback = self.params_aux.get("sample_weight_fallback", "ignore")
+        if sample_weight_fallback not in _SAMPLE_WEIGHT_FALLBACKS:
+            raise ValueError(
+                f"`ag.sample_weight_fallback` must be one of {list(_SAMPLE_WEIGHT_FALLBACKS)}. "
+                f"Found: {sample_weight_fallback!r}"
+            )
 
     @property
     def path_suffix(self) -> str:
@@ -1505,6 +1515,7 @@ class AbstractModel(ModelBase, Tunable):
                 )
                 raise TimeLimitExceeded
         self.validate_fit_args(**kwargs)
+        kwargs = self._apply_sample_weight_fallback(kwargs)
         if log_resources:
             num_cpus = kwargs.get("num_cpus", None)
             num_gpus = kwargs.get("num_gpus", None)
@@ -1560,6 +1571,60 @@ class AbstractModel(ModelBase, Tunable):
                         if cudnn.deterministic != torch_cudnn_deterministic_og:
                             cudnn.deterministic = torch_cudnn_deterministic_og
         return out
+
+    def _sample_weight_fallback(self, sample_weight) -> str | None:
+        """The value of `ag.sample_weight_fallback` that applies to a fit with `sample_weight`.
+
+        None when there are no weights, and when the model does not declare the class tag
+        `supports_sample_weight=False`: the weights then go to `_fit` as they are.
+        """
+        if sample_weight is None or self._get_class_tags().get("supports_sample_weight") is not False:
+            return None
+        # a bag asks its child template, which is not initialized and has no `params_aux` yet
+        params_aux = self.params_aux if self.is_initialized() else self._get_params_aux()
+        return params_aux.get("sample_weight_fallback", "ignore")
+
+    def _apply_sample_weight_fallback(self, kwargs: dict) -> dict:
+        """The fit arguments of a model that is given sample weights it does not support.
+
+        Follows `ag.sample_weight_fallback`. With "resample", `X` and `y` become rows repeated in
+        proportion to their weight and `sample_weight` becomes None. The draw uses the model's random
+        seed. A class that has a row of positive weight keeps at least one row. `X_val`, `y_val` and
+        `sample_weight_val` stay as they are, so no copy of a fit row reaches the validation data.
+        """
+        sample_weight = kwargs.get("sample_weight")
+        fallback = self._sample_weight_fallback(sample_weight)
+        if fallback is None:
+            return kwargs
+        if fallback == "raise":
+            raise ValueError(
+                f"{self.__class__.__name__} does not support sample_weight. Set `ag.sample_weight_fallback` to "
+                f"'resample' to fit it on rows repeated in proportion to their weight, or to 'ignore' to fit it "
+                f"without the weights."
+            )
+        self._fit_metadata["sample_weight_fallback"] = fallback
+        if fallback == "ignore":
+            logger.log(
+                15,
+                f"\tsample_weight is not supported by {self.__class__.__name__}, this model will ignore them in "
+                f"training. Set `ag.sample_weight_fallback` to 'resample' to fit on rows repeated by weight.",
+            )
+            return kwargs
+
+        X, y = kwargs["X"], kwargs["y"]
+        labels = y if self.problem_type in (BINARY, MULTICLASS) else None
+        seed = self.random_seed if isinstance(self.random_seed, (int, np.integer)) else 0
+        positions = resample_positions_by_weight(sample_weight, labels=labels, random_state=seed)
+        logger.log(
+            15,
+            f"\tsample_weight is not supported by {self.__class__.__name__}: fitting on {len(positions)} rows "
+            f"repeated by weight ({len(np.unique(positions))} of {len(X)} rows occur).",
+        )
+        kwargs = kwargs.copy()
+        kwargs["X"] = X.iloc[positions].reset_index(drop=True)
+        kwargs["y"] = y.iloc[positions].reset_index(drop=True) if hasattr(y, "iloc") else np.asarray(y)[positions]
+        kwargs["sample_weight"] = None
+        return kwargs
 
     #: Set on bagged fold children before fitting: the containing bag already validated the fit
     #: constraints (`ag.min_rows`, `ag.min_cells`, ...) against the full training data, which is
@@ -4168,6 +4233,10 @@ class AbstractModel(ModelBase, Tunable):
         max_batch_size: int
             If specified, predictions on more than `max_batch_size` rows are computed in chunks of at most
             `max_batch_size` rows each (see `_predict_proba_batch`), bounding prediction-time memory usage.
+        sample_weight_fallback: str
+            What happens when `fit` is given `sample_weight` and the model declares the class tag
+            `supports_sample_weight=False`: "ignore" (default) fits without the weights, "resample" fits on
+            rows repeated in proportion to their weight, "raise" raises a ValueError.
         drop_unique: bool
             Whether to drop features that have only 1 unique value (default True).
 
@@ -4183,6 +4252,7 @@ class AbstractModel(ModelBase, Tunable):
             "problem_types",
             "ignore_constraints",
             "max_batch_size",
+            "sample_weight_fallback",
             "drop_unique",
             "model_specific_feature_generator_kwargs",
             "prep_params",

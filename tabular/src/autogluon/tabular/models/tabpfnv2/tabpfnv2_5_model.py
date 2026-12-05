@@ -627,6 +627,10 @@ class TabPFNModel(AbstractTorchModel):
         # Add some buffer to each term + 1 GB overhead to be safe
         return int(model_mem + 4 * X_mem + 2 * activation_mem + baseline_overhead_mem_est)
 
+    @classmethod
+    def _class_tags(cls) -> dict:
+        return {"supports_sample_weight": False}
+
     def _more_tags(self) -> dict:
         return {"can_refit_full": True}
 

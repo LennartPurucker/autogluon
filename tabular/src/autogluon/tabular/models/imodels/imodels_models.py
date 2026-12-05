@@ -73,6 +73,10 @@ class _IModelsModel(AbstractModel):
         for param, val in default_params.items():
             self._set_default_param_value(param, val)
 
+    @classmethod
+    def _class_tags(cls) -> dict:
+        return {"supports_sample_weight": False}
+
 
 class RuleFitModel(_IModelsModel):
     ag_key = "IM_RULEFIT"

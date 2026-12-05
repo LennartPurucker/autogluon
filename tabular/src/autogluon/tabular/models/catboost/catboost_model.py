@@ -421,6 +421,10 @@ class CatBoostModel(AbstractModel):
             **kwargs,
         )
 
+    @classmethod
+    def _class_tags(cls) -> dict:
+        return {"supports_sample_weight": True}
+
     def _more_tags(self):
         # `can_refit_full=True` because iterations is communicated at end of `_fit`
         return {"can_refit_full": True}

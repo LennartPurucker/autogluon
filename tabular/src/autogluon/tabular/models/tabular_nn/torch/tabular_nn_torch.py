@@ -216,13 +216,6 @@ class TabularNeuralNetTorchModel(AbstractNeuralNetworkModel):
             np.random.seed(get_numpy_seed(seed_value))
             torch.manual_seed(seed_value)
 
-        if sample_weight is not None:  # TODO: support
-            logger.log(
-                15,
-                f"sample_weight not yet supported for {self.__class__.__name__},"
-                " this model will ignore them in training.",
-            )
-
         if num_cpus is not None:
             self.num_dataloading_workers = max(1, int(num_cpus / 2.0))
         else:
@@ -1028,6 +1021,7 @@ class TabularNeuralNetTorchModel(AbstractNeuralNetworkModel):
         return {
             "supports_learning_curves": True,
             "reset_torch_threads": True,
+            "supports_sample_weight": False,
         }
 
     def _more_tags(self):

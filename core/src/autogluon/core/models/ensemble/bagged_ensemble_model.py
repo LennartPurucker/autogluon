@@ -514,6 +514,15 @@ class BaggedEnsembleModel(AbstractModel):
             # from `ag_args_ensemble`, or resolved from a `validation_structure`).
             logger.log(20, "\tForcing `use_child_oof=False` because `custom_splits` is specified")
             use_child_oof = False
+        if use_child_oof and self._get_model_base()._sample_weight_fallback(kwargs.get("sample_weight")) == "resample":
+            # The child's own out-of-fold predictions are predictions for the rows it was fit on. A child that
+            # resamples its fit rows by weight returns them for the resampled rows, which are not the rows of
+            # this bag. With folds, each fold model resamples the rows it is fit on and predicts the rows it
+            # holds out, which stay as they are.
+            logger.log(
+                20, "\tForcing `use_child_oof=False` because the child is fit on rows resampled by `sample_weight`"
+            )
+            use_child_oof = False
         if use_child_oof:
             if self.is_fit():
                 # TODO: We may want to throw an exception instead and avoid calling fit more than once
@@ -2216,6 +2225,10 @@ class BaggedEnsembleModel(AbstractModel):
         )
 
         return hpo_results
+
+    @classmethod
+    def _class_tags(cls) -> dict:
+        return {"supports_sample_weight": True}
 
     def _more_tags(self) -> dict:
         return {

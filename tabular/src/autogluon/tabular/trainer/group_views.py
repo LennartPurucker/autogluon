@@ -709,6 +709,10 @@ class GroupCollapsedModel(AbstractModel):
             template.model_base = self.model.convert_to_refit_full_template()
         return template
 
+    @classmethod
+    def _class_tags(cls) -> dict:
+        return {"supports_sample_weight": True}
+
 
 class GroupPooledWeightedEnsembleModel(WeightedEnsembleModel):
     """`WeightedEnsembleModel` over the group views: every base model's predictions are pooled within groups.

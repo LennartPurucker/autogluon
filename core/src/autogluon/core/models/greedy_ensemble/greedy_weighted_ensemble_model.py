@@ -141,6 +141,10 @@ class GreedyWeightedEnsembleModel(AbstractModel):
     def _get_default_stopping_metric(self):
         return self.eval_metric
 
+    @classmethod
+    def _class_tags(cls) -> dict:
+        return {"supports_sample_weight": True}
+
 
 class SimpleWeightedEnsembleModel(GreedyWeightedEnsembleModel):
     ag_key = "SIMPLE_ENS_WEIGHTED"

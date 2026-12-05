@@ -235,6 +235,10 @@ class NoriModel(AbstractTorchModel):
         self.model.device = device
         self.model._predictor = None
 
+    @classmethod
+    def _class_tags(cls) -> dict:
+        return {"supports_sample_weight": False}
+
     def _more_tags(self) -> dict:
         return {"can_refit_full": True}
 

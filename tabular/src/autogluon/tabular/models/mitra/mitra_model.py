@@ -395,6 +395,7 @@ class MitraModel(AbstractTorchModel):
             "can_set_device": True,
             "set_device_on_save_to": None,
             "set_device_on_load": False,
+            "supports_sample_weight": False,
         }
 
     def _more_tags(self) -> dict:

@@ -437,6 +437,10 @@ class RealMLPModel(AbstractTorchModel):
             n_features_eff += cardinality if cardinality <= 9 else 8
         return int(1.65e9 + 660 * n_train + 0.05e6 * n_features_eff + 28 * n_train * n_features_eff)
 
+    @classmethod
+    def _class_tags(cls) -> dict:
+        return {"supports_sample_weight": False}
+
     def _more_tags(self) -> dict:
         # The fit records its best epoch in `params_trained["stop_epoch"]`; a refit trains the same `n_epochs`
         # schedule on all rows and stops there.
