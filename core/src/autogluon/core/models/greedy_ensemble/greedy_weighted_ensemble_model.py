@@ -141,6 +141,11 @@ class GreedyWeightedEnsembleModel(AbstractModel):
     def _get_default_stopping_metric(self):
         return self.eval_metric
 
+    @classmethod
+    def _class_tags(cls) -> dict:
+        # the features are the predictions of other models, which hold a column per class of the problem
+        return {"handles_absent_classes": True}
+
 
 class SimpleWeightedEnsembleModel(GreedyWeightedEnsembleModel):
     ag_key = "SIMPLE_ENS_WEIGHTED"

@@ -55,6 +55,7 @@ class AbstractTabularLearner(AbstractLearner):
         weight_evaluation: bool = False,
         groups: str | None = None,
         save_to_disk: bool = True,
+        keep_rare_classes: bool = False,
     ):
         super().__init__(path_context=path_context, random_state=random_state, save_to_disk=save_to_disk)
         self.label = label
@@ -62,6 +63,9 @@ class AbstractTabularLearner(AbstractLearner):
         if self.ignored_columns is None:
             self.ignored_columns = []
         self.threshold = label_count_threshold
+        #: Keep every training row of a multiclass problem: no class is dropped for being rare, whatever
+        #: `label_count_threshold` says, and no row of a rare class is copied.
+        self.keep_rare_classes = keep_rare_classes
         self.problem_type = problem_type
         #: `model_class_settings` applied by the predictor's fit, re-applied when the predictor loads.
         self.model_class_settings: dict | None = None

@@ -1028,6 +1028,7 @@ class TabularNeuralNetTorchModel(AbstractNeuralNetworkModel):
         return {
             "supports_learning_curves": True,
             "reset_torch_threads": True,
+            "handles_absent_classes": True,
         }
 
     def _more_tags(self):

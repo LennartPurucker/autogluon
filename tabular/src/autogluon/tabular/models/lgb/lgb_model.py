@@ -738,6 +738,7 @@ class LGBModel(AbstractModel):
         return {
             "can_estimate_memory_usage_static_lite": True,
             "supports_learning_curves": True,
+            "handles_absent_classes": True,
         }
 
     def _more_tags(self):

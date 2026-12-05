@@ -140,6 +140,15 @@ class DefaultLearner(AbstractTabularLearner):
             # at k == n_groups with a single repeat (verified for binary, multiclass and regression).
             num_bag_sets = 1
             num_bag_folds = len(X[self.groups].unique())
+        keep_rare_classes = self.keep_rare_classes
+        if not keep_rare_classes and self._passes_custom_splits(trainer_fit_kwargs):
+            # explicit bagging splits address the training rows by position
+            keep_rare_classes = True
+            if self.problem_type == MULTICLASS:
+                logger.log(
+                    20,
+                    "Keeping every training row, rare classes included: `custom_splits` addresses rows by position.",
+                )
         X_og = None if infer_limit_batch_size is None else X
         # Seconds mode: fixed budget, trainer time limit unaffected.
         # Fraction mode: budget = time_limit * fraction, actual preprocessing time deducted from trainer time limit.
@@ -185,6 +194,7 @@ class DefaultLearner(AbstractTabularLearner):
             time_limit=time_limit_for_preprocessing,
             validation_structure=validation_structure,
             no_validation=no_validation,
+            keep_rare_classes=keep_rare_classes,
         )
         if structure_splits is not None:
             # Every bagged model consumes the same structure-aware splits (CVSplitter reads
@@ -336,8 +346,13 @@ class DefaultLearner(AbstractTabularLearner):
         time_limit: float | None = None,
         validation_structure=None,
         no_validation: bool = False,
+        keep_rare_classes: bool = False,
     ):
-        """General data processing steps used for all models."""
+        """General data processing steps used for all models.
+
+        With `keep_rare_classes`, the training rows of a multiclass problem reach the trainer as they are:
+        no class is dropped for being rare and no row of a rare class is copied.
+        """
         X = self._check_for_non_finite_values(X, name="train", is_train=True)
         if X_val is not None:
             X_val = self._check_for_non_finite_values(X_val, name="val", is_train=False)
@@ -348,7 +363,12 @@ class DefaultLearner(AbstractTabularLearner):
         if X_val is not None and self.label in X_val.columns:
             holdout_frac = 1
 
-        if self.eval_metric is not None and self.eval_metric.needs_proba and self.problem_type == MULTICLASS:
+        if (
+            not keep_rare_classes
+            and self.eval_metric is not None
+            and self.eval_metric.needs_proba
+            and self.problem_type == MULTICLASS
+        ):
             # Metric requires all classes present in training to be able to compute a score
             if num_bag_folds > 0:
                 self.threshold = 2
@@ -374,9 +394,17 @@ class DefaultLearner(AbstractTabularLearner):
             else:
                 self.threshold = 1
 
-        self.threshold, holdout_frac, num_bag_folds = self.adjust_threshold_if_necessary(
-            X[self.label], threshold=self.threshold, holdout_frac=holdout_frac, num_bag_folds=num_bag_folds
-        )
+        if keep_rare_classes:
+            # A class of a single row stays. A model whose rows lack a class is fit on the classes present
+            # (`AbstractModel._restrict_to_present_classes`).
+            self.threshold = 1
+            _, holdout_frac, num_bag_folds = self._adjust_threshold_if_necessary(
+                X[self.label], threshold=1, holdout_frac=holdout_frac, num_bag_folds=num_bag_folds
+            )
+        else:
+            self.threshold, holdout_frac, num_bag_folds = self.adjust_threshold_if_necessary(
+                X[self.label], threshold=self.threshold, holdout_frac=holdout_frac, num_bag_folds=num_bag_folds
+            )
 
         # Gets labels prior to removal of infrequent classes
         y_uncleaned = X[self.label].copy()
@@ -710,6 +738,26 @@ class DefaultLearner(AbstractTabularLearner):
             w = None
 
         return X, y, w, holdout_frac
+
+    @staticmethod
+    def _passes_custom_splits(trainer_fit_kwargs: dict) -> bool:
+        """Whether the fit passes explicit bagging splits (`custom_splits`), for every model or for one of them."""
+
+        def has_custom_splits(config) -> bool:
+            if isinstance(config, dict):
+                if config.get("ag.ens.custom_splits") is not None:
+                    return True
+                ag_args_ensemble = config.get("ag_args_ensemble")
+                if isinstance(ag_args_ensemble, dict) and ag_args_ensemble.get("custom_splits") is not None:
+                    return True
+                return any(has_custom_splits(value) for value in config.values())
+            if isinstance(config, list):
+                return any(has_custom_splits(value) for value in config)
+            return False
+
+        return has_custom_splits(trainer_fit_kwargs.get("core_kwargs")) or has_custom_splits(
+            trainer_fit_kwargs.get("hyperparameters")
+        )
 
     def adjust_threshold_if_necessary(self, y, threshold, holdout_frac, num_bag_folds):
         new_threshold, new_holdout_frac, new_num_bag_folds = self._adjust_threshold_if_necessary(

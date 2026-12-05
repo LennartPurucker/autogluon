@@ -1482,6 +1482,7 @@ class AbstractModel(ModelBase, Tunable):
         time_start = time.time()
         # A fold model fit in a worker process starts from default settings there.
         self._apply_settings_snapshots()
+        kwargs, classes_fit = self._restrict_to_present_classes(kwargs)
         kwargs = self.initialize(
             **kwargs
         )  # FIXME: This might have to go before self._preprocess_fit_args, but then time_limit might be incorrect in **kwargs init to initialize
@@ -1542,6 +1543,9 @@ class AbstractModel(ModelBase, Tunable):
             if out is None:
                 out = self
             out._check_features_not_mutated(features_in=features_in)
+            if classes_fit is not None:
+                # set after `_fit`, whose own validation scores are on the classes present
+                out._set_classes_fit(classes_fit=classes_fit[0], num_classes_problem=classes_fit[1])
             out = out._post_fit(**kwargs)
         finally:
             # Always executed even if _fit or _post_fit raise
@@ -1569,6 +1573,13 @@ class AbstractModel(ModelBase, Tunable):
     #: child and lose the model entirely.
     _fit_constraints_validated_upstream: bool = False
 
+    #: The classes of the problem this model was fit on, when its training labels lacked some of them
+    #: (see `_restrict_to_present_classes`). None for a model fit on every class.
+    _classes_fit: np.ndarray | None = None
+    #: The number of classes of the problem, set together with `_classes_fit`. `num_classes` is then the
+    #: number of classes the model was fit on.
+    _num_classes_problem: int | None = None
+
     #: Whether the model reads features of special type `S_GROUP_KEY` (the group a row belongs to). Such a
     #: feature is row-aligned side information for per-group models, so every other model leaves it out of
     #: its features (see `_get_valid_features`).
@@ -1576,6 +1587,91 @@ class AbstractModel(ModelBase, Tunable):
 
     def _uses_group_key(self) -> bool:
         return self.uses_group_key
+
+    def _restrict_to_present_classes(self, kwargs: dict) -> tuple[dict, tuple[np.ndarray, int] | None]:
+        """
+        Restrict a multiclass fit to the classes present in its training labels.
+
+        The training rows of a model can lack a class of the problem, for example the rows of one fold under
+        grouped or explicit bagging splits. Many models then fail, or return fewer probability columns than
+        the problem has classes. A model that does not declare the class tag `handles_absent_classes` is
+        therefore fit on the classes present: the labels are renumbered to `0..k-1`, `num_classes` becomes `k`,
+        and validation and test rows of an absent class are left out, since the model cannot predict them.
+        After the fit, `predict_proba` returns a column for every class of the problem, with a probability
+        of zero for the absent ones.
+
+        Nothing changes when every class is present, when `num_classes` is not passed to `fit`, or for a model
+        that was initialized before `fit` (its parameters may already depend on `num_classes`).
+
+        Returns
+        -------
+        The fit arguments to use, and `(classes present, number of classes of the problem)` when the fit was
+        restricted, else None.
+        """
+        y = kwargs.get("y")
+        num_classes = kwargs.get("num_classes")
+        if self.problem_type != MULTICLASS or y is None or num_classes is None or self._is_initialized:
+            return kwargs, None
+        if self._get_class_tags().get("handles_absent_classes", False):
+            return kwargs, None
+        labels = np.asarray(y)
+        if labels.ndim != 1 or len(labels) == 0 or not np.issubdtype(labels.dtype, np.integer):
+            return kwargs, None
+        classes = np.unique(labels)
+        if len(classes) >= num_classes or classes[0] < 0 or classes[-1] >= num_classes:
+            return kwargs, None
+        if len(classes) < 2:
+            raise ValueError(
+                f"The training labels of {self.__class__.__name__} hold a single class ({classes[0]}) "
+                f"of the {num_classes} classes of the problem. A model needs at least two classes to fit on."
+            )
+        logger.log(
+            20,
+            f"\tThe training labels lack {num_classes - len(classes)} of the {num_classes} classes. "
+            f"Fitting on the {len(classes)} classes present; the absent classes get a probability of zero.",
+        )
+        new_label = np.full(num_classes, -1, dtype=np.int64)
+        new_label[classes] = np.arange(len(classes))
+
+        def renumber(labels_in):
+            values = new_label[np.asarray(labels_in)]
+            if isinstance(labels_in, pd.Series):
+                return pd.Series(values, index=labels_in.index, name=labels_in.name)
+            return values
+
+        kwargs = kwargs.copy()
+        kwargs["y"] = renumber(y)
+        kwargs["num_classes"] = len(classes)
+        for rows in ("val", "test"):
+            y_rows = kwargs.get(f"y_{rows}")
+            if y_rows is None:
+                continue
+            names = [f"X_{rows}", f"y_{rows}", f"sample_weight_{rows}"]
+            present = np.isin(np.asarray(y_rows), classes)
+            if not present.any():
+                kwargs.update(dict.fromkeys(names))
+                continue
+            if not present.all():
+                for name in names:
+                    if kwargs.get(name) is not None:
+                        kwargs[name] = kwargs[name][present]
+            kwargs[f"y_{rows}"] = renumber(kwargs[f"y_{rows}"])
+        return kwargs, (classes, int(num_classes))
+
+    def _set_classes_fit(self, classes_fit: np.ndarray, num_classes_problem: int) -> None:
+        self._classes_fit = classes_fit
+        self._num_classes_problem = num_classes_problem
+        absent = np.setdiff1d(np.arange(num_classes_problem), classes_fit)
+        self._fit_metadata["absent_classes"] = [int(c) for c in absent]
+
+    def _expand_to_problem_classes(self, y_pred_proba: np.ndarray) -> np.ndarray:
+        """Give the probabilities of a model fit on a part of the classes a column of zeros per absent class."""
+        if self._classes_fit is None:
+            return y_pred_proba
+        y_pred_proba = np.asarray(y_pred_proba)
+        expanded = np.zeros((len(y_pred_proba), self._num_classes_problem), dtype=y_pred_proba.dtype)
+        expanded[:, self._classes_fit] = y_pred_proba
+        return expanded
 
     # FIXME: Simply log a message that the model is being skipped instead of logging a traceback.
     def validate_fit_args(self, X: pd.DataFrame, feature_metadata: FeatureMetadata | None = None, **kwargs):
@@ -2022,6 +2118,7 @@ class AbstractModel(ModelBase, Tunable):
         if normalize is None:
             normalize = self.normalize_pred_probas
         y_pred_proba = self._predict_proba(X=X, **kwargs)
+        y_pred_proba = self._expand_to_problem_classes(y_pred_proba)
         if normalize:
             y_pred_proba = normalize_pred_probas(y_pred_proba, self.problem_type)
         y_pred_proba = y_pred_proba.astype(np.float32)
@@ -2082,7 +2179,8 @@ class AbstractModel(ModelBase, Tunable):
                 return y_pred_proba[:, 1]
             else:
                 return y_pred_proba
-        elif y_pred_proba.shape[1] > 2:  # Multiclass, Softclass
+        elif y_pred_proba.shape[1] > 2 or self.problem_type in (MULTICLASS, SOFTCLASS):
+            # a multiclass model fit on two of the classes has two columns
             return y_pred_proba
         else:  # Unknown problem type
             raise AssertionError(f'Unknown y_pred_proba format for `problem_type="{self.problem_type}"`.')

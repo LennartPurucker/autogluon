@@ -37,4 +37,10 @@ _DEFAULT_CLASS_TAGS = {
     # For large datasets, it is much faster to get a memory estimate using this technique rather than having to first initialize the model
     # For example, going from 15s -> 0.1s, approximately a 100x speedup.
     "can_estimate_memory_usage_static": False,
+    # Whether the model can be fit on multiclass training labels that lack some of the `num_classes` classes
+    #  and still returns a probability column for every class.
+    #  If False, `AbstractModel.fit` fits such a model on the classes present in its training labels,
+    #  and `predict_proba` returns a probability of zero for the absent classes.
+    #  A model whose features are predictions of other models (an ensemble) must set this to True.
+    "handles_absent_classes": False,
 }

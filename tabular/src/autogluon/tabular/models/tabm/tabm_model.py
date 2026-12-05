@@ -315,6 +315,7 @@ class TabMModel(AbstractTorchModel):
     def _class_tags(cls):
         return {
             "reset_torch_threads": True,
+            "handles_absent_classes": True,
         }
 
     def _more_tags(self) -> dict:

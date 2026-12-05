@@ -188,6 +188,10 @@ class CatBoostModel(AbstractModel):
                 "loss_function",
                 CATBOOST_EVAL_METRIC_TO_LOSS_FUNCTION.get(params["eval_metric"], params["eval_metric"]),
             )
+        elif self.problem_type == MULTICLASS and self.num_classes == 2:
+            # A multiclass model fit on two of the classes. CatBoost would infer a binary loss from the
+            # labels, which it refuses next to a multiclass eval metric.
+            params.setdefault("loss_function", "MultiClass")
 
         model_type = CatBoostClassifier if self.problem_type in PROBLEM_TYPES_CLASSIFICATION else CatBoostRegressor
         num_rows_train = len(X)

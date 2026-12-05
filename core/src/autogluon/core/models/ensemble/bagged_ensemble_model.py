@@ -2217,6 +2217,11 @@ class BaggedEnsembleModel(AbstractModel):
 
         return hpo_results
 
+    @classmethod
+    def _class_tags(cls) -> dict:
+        # the bag passes its labels on; each child is fit on the classes present in its own rows
+        return {"handles_absent_classes": True}
+
     def _more_tags(self) -> dict:
         return {
             "valid_oof": True,

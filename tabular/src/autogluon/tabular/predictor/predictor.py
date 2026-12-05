@@ -229,6 +229,11 @@ class TabularPredictor:
             label_count_threshold : int, default = 10
                 For multi-class classification problems, this is the minimum number of times a label must appear in dataset in order to be considered an output class.
                 AutoGluon will ignore any classes whose labels do not appear at least this many times in the dataset (i.e. will never predict them).
+            keep_rare_classes : bool, default = False
+                For multi-class classification problems, keep every training row: no class is dropped for being rare, whatever `label_count_threshold` says,
+                and no row of a rare class is copied. A model whose training rows lack a class, such as one fold of a bagged model,
+                is fit on the classes present and predicts a probability of zero for the others.
+                Always on when explicit bagging splits are passed (`custom_splits` in `ag_args_ensemble`), since they address the training rows by position.
             cache_data : bool, default = True
                 When enabled, the training and validation data are saved to disk for future reuse.
                 Enables advanced functionality in predictor such as `fit_extra()` and feature importance calculation on the original data.
