@@ -8,6 +8,7 @@ from collections import defaultdict
 
 import numpy as np
 import pandas as pd
+import scipy.sparse
 import sklearn
 from packaging.version import parse as parse_version
 from sklearn.compose import ColumnTransformer
@@ -237,65 +238,135 @@ class LinearModel(AbstractModel):
         else:
             time_left = None
 
-        if time_left is not None and max_iter >= 200 and self.problem_type != REGRESSION:
-            max_iter_list = [100, max_iter - 100]
-        else:
-            max_iter_list = [max_iter]
-
         fit_args = dict(X=X, y=y)
         if sample_weight is not None:
             fit_args["sample_weight"] = sample_weight
 
-        if len(max_iter_list) > 1:
-            params["warm_start"] = True  # Force True
-
-        total_iter = 0
-        total_iter_used = 0
-        total_max_iter = sum(max_iter_list)
-        model = model_cls(max_iter=max_iter_list[0], **params)
-        early_stop = False
-        for i, cur_max_iter in enumerate(max_iter_list):
-            if time_left is not None and (i > 0):
-                time_spent = time.time() - time_fit_model_start
-                time_left_train = time_left - time_spent
-                time_per_iter = time_spent / total_iter
-                time_to_train_cur_max_iter = time_per_iter * cur_max_iter
-                if time_to_train_cur_max_iter > time_left_train:
-                    cur_max_iter = min(int(time_left_train / time_per_iter) - 1, cur_max_iter)
-                    if cur_max_iter <= 0:
-                        logger.warning(
-                            f"\tEarly stopping due to lack of time remaining. Fit {total_iter}/{total_max_iter} iters..."
-                        )
-                        break
-                    early_stop = True
-
-            model.max_iter = cur_max_iter
-            with warnings.catch_warnings():
-                # Filter the not-converged warning since we are purposefully training in increments.
-                # FIXME: Annoyingly, this doesn't filter the warning on Mac due to how multiprocessing works when n_cpus>1. Unsure how to fix.
-                warnings.simplefilter(action="ignore", category=UserWarning)
-                model = model.fit(**fit_args)
-            total_iter += model.max_iter
-            if model.n_iter_ is not None:
-                if isinstance(model.n_iter_, int):
-                    total_iter_used += model.n_iter_
-                else:
-                    try:
-                        # FIXME: For some reason this crashes on regression with some versions of scikit-learn.
-                        total_iter_used += model.n_iter_[0]
-                    except Exception:
-                        pass
-            else:
-                total_iter_used += model.max_iter
-            if early_stop:
-                if total_iter_used == total_iter:  # Not yet converged
-                    logger.warning(
-                        f"\tEarly stopping due to lack of time remaining. Fit {total_iter}/{total_max_iter} iters..."
-                    )
-                break
+        if time_left is not None and self._continues_from_coefficients(model_cls, params):
+            model, total_iter = self._fit_in_stages(model_cls, params, fit_args, max_iter, time_left)
+        else:
+            if time_left is not None and self._solves_by_iterating_on_sparse(model_cls, params, X):
+                max_iter = self._max_iter_for_time(X, max_iter, time_left)
+            model = self._fit_stage(model_cls(max_iter=max_iter, **params), fit_args)
+            total_iter = max_iter
 
         self.model = model
         self.params_trained["max_iter"] = total_iter
+
+    @staticmethod
+    def _fit_stage(model, fit_args: dict):
+        with warnings.catch_warnings():
+            # Filter the not-converged warning since we are purposefully training in increments.
+            # FIXME: Annoyingly, this doesn't filter the warning on Mac due to how multiprocessing works when n_cpus>1. Unsure how to fix.
+            warnings.simplefilter(action="ignore", category=UserWarning)
+            return model.fit(**fit_args)
+
+    @staticmethod
+    def _continues_from_coefficients(model_cls, params: dict) -> bool:
+        """Whether a second call to `fit` continues from the coefficients of the first (`warm_start`)."""
+        if model_cls.__name__ == "LogisticRegression":
+            return params.get("solver") != "liblinear"
+        return model_cls.__name__ == "Lasso"
+
+    def _fit_in_stages(self, model_cls, params: dict, fit_args: dict, max_iter: int, time_left: float):
+        """Fit a model that continues from its coefficients, in stages that fit into `time_left` seconds.
+
+        The solver cannot be stopped from outside, so a stage is what has to fit into the time left.
+        A first stage of one iteration measures what an iteration costs, with the overhead of a call to `fit`.
+        If 100 iterations fit into the time left at that cost, the fit starts over with a first stage of 100
+        iterations, which is the whole fit of a model that converges within them. Otherwise it continues from
+        the one iteration. Every later stage has as many iterations as all stages before it together, capped
+        to 80% of the time left at the cost measured so far. The fit ends when the solver converges, when
+        `max_iter` is reached, or when no iteration fits into the time left.
+
+        Returns the model and the number of iterations its stages allowed.
+
+        Raises
+        ------
+        TimeLimitExceeded
+            If the first iteration alone takes longer than `time_left`.
+        """
+        time_start = time.time()
+        params = {**params, "warm_start": True}
+
+        def converged(model, num_iter: int) -> bool:
+            try:
+                return int(np.max(model.n_iter_)) < num_iter
+            except (AttributeError, TypeError, ValueError):
+                return False
+
+        model = self._fit_stage(model_cls(max_iter=1, **params), fit_args)
+        done = 1
+        spent = time.time() - time_start
+        if spent >= time_left:
+            logger.warning(f"\tOne solver iteration took {spent:.1f}s and the time left was {time_left:.1f}s.")
+            raise TimeLimitExceeded
+        first_stage = min(100, max_iter)
+        if first_stage > 1 and spent * first_stage <= time_left - spent:
+            model = self._fit_stage(model_cls(max_iter=first_stage, **params), fit_args)
+            done = first_stage
+            if converged(model, first_stage):
+                return model, done
+        while done < max_iter:
+            spent = max(time.time() - time_start, 1e-9)
+            stage = min(done, max_iter - done, int(0.8 * (time_left - spent) * done / spent))
+            if stage < 1:
+                logger.warning(f"\tEarly stopping due to lack of time remaining. Fit {done}/{max_iter} iters...")
+                break
+            model.max_iter = stage
+            model = self._fit_stage(model, fit_args)
+            done += stage
+            if converged(model, stage):
+                break
+        return model, done
+
+    @staticmethod
+    def _solves_by_iterating_on_sparse(model_cls, params: dict, X) -> bool:
+        """Whether Ridge solves this fit with a solver that does one product with `X` and one with `X.T` per iteration.
+
+        Ridge solves sparse data by conjugate gradient unless a solver is named. It cannot continue from its
+        coefficients, so `max_iter` is its only handle on the fit time. Dense data is solved directly, in a
+        time that no parameter changes.
+        """
+        return (
+            model_cls.__name__ == "Ridge"
+            and scipy.sparse.issparse(X)
+            and params.get("solver", "auto") in ("auto", "sparse_cg", "lsqr")
+            and not params.get("positive", False)
+        )
+
+    @staticmethod
+    def _seconds_per_product_pair(X) -> float:
+        """Seconds for one product with sparse `X` and one with its transpose, the fastest of three."""
+        vector = np.ones(X.shape[1])
+        X_transposed = X.T
+        seconds = []
+        for _ in range(3):
+            start = time.perf_counter()
+            X_transposed @ (X @ vector)
+            seconds.append(time.perf_counter() - start)
+        return min(seconds)
+
+    def _max_iter_for_time(self, X, max_iter: int, time_left: float) -> int:
+        """`max_iter` lowered to the iterations of an iterative Ridge solver that fit into half of `time_left`.
+
+        Half, because an iteration also updates its vectors and the solver sets up before the first one.
+
+        Raises
+        ------
+        TimeLimitExceeded
+            If not even one iteration fits.
+        """
+        seconds_per_iter = max(self._seconds_per_product_pair(X), 1e-9)
+        max_iter_time = int(0.5 * time_left / seconds_per_iter)
+        if max_iter_time < 1:
+            raise TimeLimitExceeded
+        if max_iter_time < max_iter:
+            logger.warning(
+                f"\tLimiting the solver to {max_iter_time}/{max_iter} iters to fit into the time remaining "
+                f"({seconds_per_iter:.3f}s per iter)..."
+            )
+        return min(max_iter, max_iter_time)
 
     def _select_features_handle_text_include(
         self, df, categorical_featnames, language_featnames, continuous_featnames, bool_featnames
