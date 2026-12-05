@@ -1,4 +1,5 @@
 import shutil
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -461,3 +462,65 @@ def test_dynamic_stacking_false_allows_two_groups():
     )
     assert len(predictor.predict_oof()) == len(df)
     shutil.rmtree(predictor.path)
+
+
+@pytest.mark.parametrize("fails", ["before_the_learner_is_fit", "after_the_learner_is_fit"])
+@pytest.mark.parametrize("clean_up_fits", [True, False])
+def test_dynamic_stacking_failed_sub_fit_leaves_the_predictor_usable(tmp_path, monkeypatch, fails, clean_up_fits):
+    """A DyStack sub-fit that fails in this process must not leave its learner on the predictor.
+
+    The sub-fit borrows the predictor and swaps in a learner of its own. If the sub-fit raised, the predictor kept
+    that learner, and the fit that follows stopped with "Learner is already fit.", which hid the error of the
+    sub-fit. The predictor has to continue as it does after a sub-fit that fails in a ray process: the error is
+    logged, stacking is kept, and the fit runs in the predictor's own path.
+    """
+    from autogluon.tabular import TabularPredictor
+
+    rng = np.random.default_rng(0)
+    n = 120
+    data = pd.DataFrame({"a": rng.normal(size=n), "b": rng.normal(size=n)})
+    data["y"] = (data["a"] + rng.normal(scale=0.3, size=n) > 0).astype(int)
+
+    calls = []
+    original_fit = TabularPredictor._fit
+
+    def fit_that_fails_in_the_sub_fit(self, ag_fit_kwargs, ag_post_fit_kwargs):
+        calls.append(len(ag_fit_kwargs["X"]))
+        if len(calls) > 1:
+            return original_fit(self, ag_fit_kwargs=ag_fit_kwargs, ag_post_fit_kwargs=ag_post_fit_kwargs)
+        if fails == "after_the_learner_is_fit":
+            original_fit(self, ag_fit_kwargs=ag_fit_kwargs, ag_post_fit_kwargs=ag_post_fit_kwargs)
+        raise RuntimeError("the sub-fit failed")
+
+    monkeypatch.setattr(TabularPredictor, "_fit", fit_that_fails_in_the_sub_fit)
+
+    predictor = TabularPredictor(label="y", path=str(tmp_path / "predictor"), verbosity=0).fit(
+        data,
+        hyperparameters={"DUMMY": {}},
+        num_bag_folds=2,
+        num_bag_sets=1,
+        num_stack_levels=1,
+        dynamic_stacking=True,
+        ds_args=dict(
+            validation_procedure="holdout",
+            holdout_frac=1 / 4,
+            memory_safe_fits=False,
+            enable_ray_logging=False,
+            clean_up_fits=clean_up_fits,
+        ),
+    )
+
+    # the sub-fit ran on the rows left after the holdout, the fit after it on all rows
+    assert calls == [90, 120]
+    # the fit ran with the predictor's own learner and path, and kept stacking
+    assert predictor.is_fit
+    assert Path(predictor.path).resolve() == (tmp_path / "predictor").resolve()
+    assert (tmp_path / "predictor" / "learner.pkl").exists()
+    assert any(name.endswith("_L2") for name in predictor.model_names())
+    assert len(predictor.predict(data)) == n
+    sub_fit_path = tmp_path / "predictor" / "ds_sub_fit" / "sub_fit_ho"
+    if clean_up_fits:
+        assert not sub_fit_path.exists()
+        assert predictor._sub_fits == []
+    else:
+        assert [str(path) for path in predictor._sub_fits] == [str(sub_fit_path)]

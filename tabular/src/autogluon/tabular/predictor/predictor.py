@@ -7530,32 +7530,40 @@ def _dystack(
     predictor._learner.set_contexts(path_context=ds_fit_context)
     logger.log(20, "Running DyStack sub-fit ...")
     try:
-        predictor._fit(ag_fit_kwargs=ag_fit_kwargs, ag_post_fit_kwargs=ag_post_fit_kwargs)
-    except Exception as e:
-        return False, None, e
+        try:
+            predictor._fit(ag_fit_kwargs=ag_fit_kwargs, ag_post_fit_kwargs=ag_post_fit_kwargs)
+        except Exception as e:
+            return False, None, e
 
-    if not predictor.model_names():
-        logger.log(
-            20, "Unable to determine stacked overfitting. AutoGluon's sub-fit did not successfully train any models!"
-        )
-        stacked_overfitting = False
-        ho_leaderboard = None
-    else:
-        leaderboard_kwargs = dict()
-        if predictor.model_best in predictor.model_refit_map(inverse=True):
-            leaderboard_kwargs = dict(refit_full=True, set_refit_score_to_parent=True)
-        # Determine stacked overfitting
-        ho_leaderboard = predictor.leaderboard(data=val_data, **leaderboard_kwargs).reset_index(drop=True)
-        stacked_overfitting = check_stacked_overfitting_from_leaderboard(ho_leaderboard)
+        if not predictor.model_names():
+            logger.log(
+                20,
+                "Unable to determine stacked overfitting. AutoGluon's sub-fit did not successfully train any models!",
+            )
+            stacked_overfitting = False
+            ho_leaderboard = None
+        else:
+            leaderboard_kwargs = dict()
+            if predictor.model_best in predictor.model_refit_map(inverse=True):
+                leaderboard_kwargs = dict(refit_full=True, set_refit_score_to_parent=True)
+            # Determine stacked overfitting
+            ho_leaderboard = predictor.leaderboard(data=val_data, **leaderboard_kwargs).reset_index(drop=True)
+            stacked_overfitting = check_stacked_overfitting_from_leaderboard(ho_leaderboard)
+    finally:
+        # The predictor leaves the sub-fit with the learner it entered with, also when the sub-fit failed. A sub-fit
+        # that runs in this process would otherwise leave its own learner behind: fit, or half fit, and saving to the
+        # sub-fit's path. The fit that follows would then stop with "Learner is already fit." and hide the error
+        # of the sub-fit.
+        del predictor._learner
+        predictor._learner = learner_og
 
-    del predictor._learner
-    predictor._learner = learner_og
-
-    if clean_up_fits:
-        logger.log(20, f"Deleting DyStack predictor artifacts (clean_up_fits={clean_up_fits}) ...")
-        _safe_rmtree(path=ds_fit_context)
-    else:
-        predictor._sub_fits.append(ds_fit_context)
+        if clean_up_fits:
+            # a sub-fit that failed early has written nothing
+            if os.path.isdir(ds_fit_context):
+                logger.log(20, f"Deleting DyStack predictor artifacts (clean_up_fits={clean_up_fits}) ...")
+                _safe_rmtree(path=ds_fit_context)
+        else:
+            predictor._sub_fits.append(ds_fit_context)
 
     return stacked_overfitting, ho_leaderboard, None
 
