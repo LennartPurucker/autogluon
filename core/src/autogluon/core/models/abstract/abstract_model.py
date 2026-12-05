@@ -27,7 +27,7 @@ from autogluon.common.utils.utils import setup_outputdir
 from autogluon.features.generators.abstract import AbstractFeatureGenerator
 from autogluon.features.generators.bulk import BulkFeatureGenerator
 from autogluon.features.registry._ag_feature_generator_registry import ag_feature_generator_registry
-from autogluon.features.registry.parse_custom_generator import resolve_fg_class
+from autogluon.features.registry.parse_custom_generator import is_generator_spec, resolve_fg_class
 
 from ... import metrics
 from ...calibrate.temperature_scaling import apply_temperature_scaling
@@ -3860,27 +3860,12 @@ class AbstractModel(ModelBase, Tunable):
 
     # TODO: Move out of AbstractModel
     def _recursive_init_preprocessors(self, prep_param: tuple | list[list | tuple]):
-        if isinstance(prep_param, list):
-            if len(prep_param) == 0:
-                param_type = "list"
-            elif len(prep_param) == 2:
-                if isinstance(prep_param[0], (str, AbstractFeatureGenerator)):
-                    param_type = "generator"
-                else:
-                    param_type = "list"
-            else:
-                param_type = "list"
-        elif isinstance(prep_param, tuple):
-            param_type = "generator"
-        else:
-            raise ValueError(f"Invalid value for prep_param: {prep_param}")
+        """
+        Initialize the feature generators of a `feature_generators` value, keeping its nesting.
 
-        if param_type == "list":
-            out = []
-            for i, p in enumerate(prep_param):
-                out.append(self._recursive_init_preprocessors(p))
-            return out
-        elif param_type == "generator":
+        Refer to `get_preprocessor` for the accepted values.
+        """
+        if is_generator_spec(prep_param):
             assert len(prep_param) == 2
             preprocessor_cls = prep_param[0]
             init_params = copy.deepcopy(prep_param[1])
@@ -3888,10 +3873,56 @@ class AbstractModel(ModelBase, Tunable):
                 preprocessor_cls=preprocessor_cls,
                 init_params=init_params,
             )
+        elif isinstance(prep_param, list):
+            return [self._recursive_init_preprocessors(p) for p in prep_param]
         else:
-            raise ValueError(f"Invalid value for prep_param: {prep_param}")
+            raise ValueError(
+                f"Invalid feature generator specification: {prep_param!r}. "
+                f"Expected a pair of a feature generator class (or its registered name) and the keyword arguments of "
+                f"its constructor, such as `(MyFeatureGenerator, {{}})` or `[MyFeatureGenerator, {{}}]`, "
+                f"or a list of such pairs."
+            )
 
     def get_preprocessor(self, ag_params: dict | None = None) -> AbstractFeatureGenerator | None:
+        """
+        Construct the model-specific feature generator from `ag.model_specific_feature_generator_kwargs`.
+
+        The value is a dict, or a list of dicts whose feature generators are applied one after the other.
+        A dict has the keys:
+
+        feature_generators
+            The feature generators to construct. A single generator is a pair of the generator and the keyword
+            arguments of its constructor (a dict, or None for no arguments). The generator is a class, a key of the
+            feature generator registry such as `"GroupByFeatureGenerator"`, or an import target such as
+            `"pkg.mod:Class"`. The pair is written as a tuple or as a list:
+
+                (MyFeatureGenerator, {"max_features": 100})
+                [MyFeatureGenerator, {"max_features": 100}]
+                ["GroupByFeatureGenerator", {"max_features": 100}]
+
+            A list with a registered name survives a round trip through JSON or YAML, a tuple or a class does not.
+            `feature_generators` is one such pair or a list of them. A list has the meaning of the `generators`
+            argument of `BulkFeatureGenerator`: it holds the stages that run one after the other, the generators
+            of one stage run on the same input and their outputs are concatenated, and a list inside a stage is a
+            nested `BulkFeatureGenerator`.
+            A single generator is used as is. More than one are wrapped into a `BulkFeatureGenerator` that passes
+            the input features through next to the generated ones.
+        init_kwargs
+            Keyword arguments for the wrapping `BulkFeatureGenerator`.
+        passthrough_types
+            Which input features the wrapping `BulkFeatureGenerator` passes through, as its `passthrough_types`.
+
+        Parameters
+        ----------
+        ag_params : dict | list[dict] | None, default None
+            The value to construct the feature generator from.
+            If None, the model's `ag.model_specific_feature_generator_kwargs`.
+
+        Returns
+        -------
+        AbstractFeatureGenerator | None
+            The unfitted feature generator, or None if the model has no model-specific feature generators.
+        """
         if ag_params is None:
             ag_params: dict | None = self._get_ag_params().get("model_specific_feature_generator_kwargs", None)
         if ag_params is None:
@@ -3926,6 +3957,9 @@ class AbstractModel(ModelBase, Tunable):
             return None
 
         preprocessors = self._recursive_init_preprocessors(prep_param=prep_params)
+        if isinstance(preprocessors, AbstractFeatureGenerator):
+            # `feature_generators` is a single (generator, init kwargs) pair that is not wrapped in a list
+            return preprocessors
         if len(preprocessors) == 0:
             return None
         if len(preprocessors) == 1 and isinstance(preprocessors[0], AbstractFeatureGenerator):

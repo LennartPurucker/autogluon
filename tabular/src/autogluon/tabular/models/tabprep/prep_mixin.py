@@ -9,32 +9,20 @@ import pandas as pd
 from autogluon.features import BulkFeatureGenerator
 from autogluon.features.generators.abstract import AbstractFeatureGenerator
 from autogluon.features.registry._ag_feature_generator_registry import ag_feature_generator_registry
+from autogluon.features.registry.parse_custom_generator import is_generator_spec
 
 logger = logging.getLogger(__name__)
 
 
 def _recursive_expand_prep_param(prep_param: tuple | list[list | tuple]) -> list[tuple]:
-    if isinstance(prep_param, list):
-        if len(prep_param) == 0:
-            param_type = "list"
-        elif len(prep_param) == 2:
-            if isinstance(prep_param[0], (str, AbstractFeatureGenerator)):
-                param_type = "generator"
-            else:
-                param_type = "list"
-        else:
-            param_type = "list"
-    elif isinstance(prep_param, tuple):
-        param_type = "generator"
-    else:
-        raise ValueError(f"Invalid value for prep_param: {prep_param}")
-    if param_type == "list":
+    """Flatten a nested `ag.prep_params` value into the list of its (generator, init kwargs) pairs."""
+    if is_generator_spec(prep_param):
+        return [prep_param]
+    elif isinstance(prep_param, list):
         out = []
         for p in prep_param:
             out += _recursive_expand_prep_param(p)
         return out
-    elif param_type == "generator":
-        return [prep_param]
     else:
         raise ValueError(f"Invalid value for prep_param: {prep_param}")
 
@@ -135,31 +123,13 @@ class ModelAgnosticPrepMixin:
         )
 
     def _recursive_init_preprocessors(self, prep_param: tuple | list[list | tuple]):
-        if isinstance(prep_param, list):
-            if len(prep_param) == 0:
-                param_type = "list"
-            elif len(prep_param) == 2:
-                if isinstance(prep_param[0], (str, AbstractFeatureGenerator)):
-                    param_type = "generator"
-                else:
-                    param_type = "list"
-            else:
-                param_type = "list"
-        elif isinstance(prep_param, tuple):
-            param_type = "generator"
-        else:
-            raise ValueError(f"Invalid value for prep_param: {prep_param}")
-
-        if param_type == "list":
-            out = []
-            for i, p in enumerate(prep_param):
-                out.append(self._recursive_init_preprocessors(p))
-            return out
-        elif param_type == "generator":
+        if is_generator_spec(prep_param):
             assert len(prep_param) == 2
             preprocessor_cls = prep_param[0]
             init_params = prep_param[1]
             return self._init_preprocessor(preprocessor_cls=preprocessor_cls, init_params=init_params)
+        elif isinstance(prep_param, list):
+            return [self._recursive_init_preprocessors(p) for p in prep_param]
         else:
             raise ValueError(f"Invalid value for prep_param: {prep_param}")
 

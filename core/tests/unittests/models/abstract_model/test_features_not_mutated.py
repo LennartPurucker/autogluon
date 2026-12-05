@@ -134,9 +134,23 @@ def test_features_replaced_in_fit_fails_fast(data, tmp_path, bag):
                 }
             },
         ),
+        (
+            _LstsqModel,
+            # The same generator as a list, the form a config written to JSON or YAML has
+            {
+                "ag.model_specific_feature_generator_kwargs": {
+                    "feature_generators": [[_EveryOtherColumnFeatureGenerator, {}]]
+                }
+            },
+        ),
         (_NarrowFeaturesModel, None),
     ],
-    ids=["transform_in_preprocess", "model_specific_feature_generator", "narrow_features"],
+    ids=[
+        "transform_in_preprocess",
+        "model_specific_feature_generator",
+        "model_specific_feature_generator_as_list",
+        "narrow_features",
+    ],
 )
 @pytest.mark.parametrize("bag", [False, True])
 def test_supported_feature_space_changes_predict(data, tmp_path, model_cls, hyperparameters, bag):

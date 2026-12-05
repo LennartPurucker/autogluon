@@ -32,6 +32,41 @@ def import_by_target(target: ImportTarget) -> Any:
     return obj
 
 
+def is_generator_spec(value: Any) -> bool:
+    """
+    Whether a value in a nested list of feature generators names a single generator.
+
+    A single generator is a pair of the generator and the keyword arguments of its constructor.
+    The generator is a class, a key of the feature generator registry, or an import target such as `"pkg.mod:Class"`.
+    The keyword arguments are a dict, or None for no arguments.
+    The pair is written as a tuple or as a list:
+
+        (MyFeatureGenerator, {"max_features": 100})
+        [MyFeatureGenerator, {"max_features": 100}]
+        ["GroupByFeatureGenerator", {"max_features": 100}]
+
+    A tuple is always read as a single generator. Any other list is a list of such values, which can be nested.
+
+    Parameters
+    ----------
+    value
+        The value to check.
+
+    Returns
+    -------
+    bool
+        True if `value` names a single generator, False if it is a list of values or not a valid value.
+    """
+    if isinstance(value, tuple):
+        return True
+    return (
+        isinstance(value, list)
+        and len(value) == 2
+        and isinstance(value[0], (str, type))
+        and (value[1] is None or isinstance(value[1], dict))
+    )
+
+
 def resolve_fg_class(
     name: str,
     *,
