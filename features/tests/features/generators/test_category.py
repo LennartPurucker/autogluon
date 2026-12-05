@@ -178,3 +178,159 @@ def test_category_feature_generator_count_ties_keep_category_order():
 
     # c, b and a all occur twice: the last two in category order are kept
     assert list(output_data["cat"].cat.categories) == ["b", "a"]
+
+
+LEVELS = ["low", "mid", "high", "top"]
+
+
+def _ordered_frame() -> pd.DataFrame:
+    """An ordered feature where "mid" occurs once and "top" never, next to the same values without an order."""
+    values = ["low", "low", "low", "mid", "high", "high", "high", None]
+    return pd.DataFrame(
+        {
+            "ordinal": pd.Categorical(values, categories=LEVELS, ordered=True),
+            "nominal": pd.Categorical(values, categories=LEVELS),
+        }
+    )
+
+
+def test_category_feature_generator_ordered_keeps_order_and_all_categories():
+    X = _ordered_frame()
+    generator = CategoryFeatureGenerator()  # minimum_cat_count=2
+    X_out = generator.fit_transform(X)
+
+    # every category of the order is kept, so the integer values are the positions in the order
+    assert X_out["ordinal"].cat.ordered
+    assert list(X_out["ordinal"].cat.categories) == [0, 1, 2, 3]
+    assert X_out["ordinal"].cat.codes.tolist() == [0, 0, 0, 1, 2, 2, 2, -1]
+    assert list(generator.category_map["ordinal"]) == LEVELS
+
+    # the unordered feature loses the category that occurs once and the one that never occurs
+    assert not X_out["nominal"].cat.ordered
+    assert list(generator.category_map["nominal"]) == ["low", "high"]
+    assert X_out["nominal"].cat.codes.tolist() == [0, 0, 0, -1, 1, 1, 1, -1]
+
+    # new data: a category that was rare or absent in the training data keeps its place, an unknown value is missing
+    X_new = pd.DataFrame(
+        {
+            "ordinal": pd.Categorical(["top", "mid", "low", "other"], categories=[*LEVELS, "other"], ordered=True),
+            "nominal": pd.Categorical(["top", "mid", "low", "other"], categories=[*LEVELS, "other"]),
+        }
+    )
+    X_new_out = generator.transform(X_new)
+    assert X_new_out["ordinal"].cat.codes.tolist() == [3, 1, 0, -1]
+    assert X_new_out["nominal"].cat.codes.tolist() == [-1, -1, 0, -1]
+    # fit and transform give the same dtype
+    assert X_new_out["ordinal"].dtype == X_out["ordinal"].dtype
+    assert X_new_out["nominal"].dtype == X_out["nominal"].dtype
+    assert generator.transform(X)["ordinal"].dtype == X_out["ordinal"].dtype
+    assert (X_new_out["ordinal"] > 0).tolist() == [True, True, False, False]
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [dict(cat_order="count"), dict(cat_order="alphanumeric"), dict(maximum_num_cat=1), dict(minimum_cat_count=3)],
+    ids=["count_order", "alphanumeric_order", "maximum_num_cat", "minimum_cat_count"],
+)
+def test_category_feature_generator_ordered_ignores_order_and_count_rules(kwargs):
+    generator = CategoryFeatureGenerator(**kwargs)
+    X_out = generator.fit_transform(_ordered_frame())
+    assert X_out["ordinal"].cat.ordered
+    assert list(generator.category_map["ordinal"]) == LEVELS
+    assert X_out["ordinal"].cat.codes.tolist() == [0, 0, 0, 1, 2, 2, 2, -1]
+
+
+def test_category_feature_generator_ordered_without_memory_minimization_keeps_labels():
+    generator = CategoryFeatureGenerator(minimize_memory=False)
+    X_out = generator.fit_transform(_ordered_frame())
+    assert X_out["ordinal"].dtype == pd.CategoricalDtype(LEVELS, ordered=True)
+    assert generator.transform(_ordered_frame())["ordinal"].dtype == pd.CategoricalDtype(LEVELS, ordered=True)
+
+
+def test_category_feature_generator_keep_ordered_false_treats_ordered_as_unordered():
+    X = _ordered_frame()
+    generator = CategoryFeatureGenerator(keep_ordered=False)
+    X_out = generator.fit_transform(X)
+    assert not X_out["ordinal"].cat.ordered
+    assert list(generator.category_map["ordinal"]) == ["low", "high"]
+    assert X_out["ordinal"].cat.codes.tolist() == X_out["nominal"].cat.codes.tolist()
+    X_again = generator.transform(X)
+    assert not X_again["ordinal"].cat.ordered
+    assert X_again["ordinal"].dtype == X_out["ordinal"].dtype
+
+
+def test_category_feature_generator_ordered_fillna():
+    """`fillna` chooses among the categories that satisfy the count rules, also for an ordered feature."""
+    X = _ordered_frame()
+
+    mode = CategoryFeatureGenerator(fillna="mode", minimize_memory=False)
+    X_out = mode.fit_transform(X)
+    # "low" and "high" both occur three times; the most frequent category is the last of the tie in category order
+    assert X_out["ordinal"].tolist()[-1] == "high"
+    assert X_out["ordinal"].cat.ordered
+
+    # one missing value is below `minimum_cat_count`, so it joins the rarest category that satisfies the count:
+    # "low", and not "top", which never occurs, or "mid", which occurs once
+    rare = CategoryFeatureGenerator(fillna="rare", minimize_memory=False)
+    X_out = rare.fit_transform(X)
+    assert X_out["ordinal"].tolist()[-1] == "low"
+    assert list(X_out["ordinal"].cat.categories) == LEVELS
+
+
+def test_category_feature_generator_ordered_fillna_rare_integer_category_is_new():
+    """The dedicated category for missing values is above every category of the order, kept or rare."""
+    values = [1, 1, 2, 2, 3, 3, 4, 4, 5, None, None]
+    X = pd.DataFrame({"ordinal": pd.Categorical(values, categories=[1, 2, 3, 4, 5], ordered=True)})
+    generator = CategoryFeatureGenerator(fillna="rare", minimize_memory=False)
+    X_out = generator.fit_transform(X)
+    # 5 occurs once: it stays a category of the order, so the new category is 6 and not 5
+    assert list(X_out["ordinal"].cat.categories) == [1, 2, 3, 4, 5, 6]
+    assert X_out["ordinal"].tolist() == [1, 1, 2, 2, 3, 3, 4, 4, 5, 6, 6]
+    assert X_out["ordinal"].cat.ordered
+
+
+def test_category_feature_generator_ordered_survives_pickle_and_feature_removal():
+    import pickle
+
+    X = _ordered_frame()
+    generator = CategoryFeatureGenerator()
+    X_out = generator.fit_transform(X)
+
+    loaded = pickle.loads(pickle.dumps(generator))
+    assert loaded.transform(X)["ordinal"].dtype == X_out["ordinal"].dtype
+
+    # a generator pickled without `_ordered_features` takes the flag from the data it transforms, as it did then
+    old = pickle.loads(pickle.dumps(generator))
+    del old._ordered_features
+    assert old.transform(X)["ordinal"].cat.ordered
+    assert not old.transform(X.assign(ordinal=X["ordinal"].cat.as_unordered()))["ordinal"].cat.ordered
+    # the flag was decided during fit otherwise
+    assert loaded.transform(X.assign(ordinal=X["ordinal"].cat.as_unordered()))["ordinal"].cat.ordered
+
+    loaded._remove_features_in(["ordinal"])
+    assert loaded._ordered_features == set()
+
+
+def test_category_feature_generator_ordered_through_the_default_pipeline():
+    from autogluon.features.generators import AutoMLPipelineFeatureGenerator
+
+    rng = np.random.default_rng(0)
+    n = 60
+    X = pd.DataFrame(
+        {
+            "ordinal": pd.Categorical(rng.choice(LEVELS[:3], size=n), categories=LEVELS, ordered=True),
+            "nominal": pd.Categorical(rng.choice(["a", "b", "c"], size=n)),
+            "number": rng.normal(size=n),
+        }
+    )
+    generator = AutoMLPipelineFeatureGenerator()
+    X_out = generator.fit_transform(X)
+    assert X_out["ordinal"].cat.ordered
+    assert len(X_out["ordinal"].cat.categories) == 4
+    assert not X_out["nominal"].cat.ordered
+
+    X_new = X.head(5).copy()
+    X_new["ordinal"] = pd.Categorical(["top", "low", "mid", "high", "top"], categories=LEVELS, ordered=True)
+    X_new_out = generator.transform(X_new)
+    assert X_new_out["ordinal"].dtype == X_out["ordinal"].dtype
+    assert X_new_out["ordinal"].cat.codes.tolist() == [3, 0, 1, 2, 3]

@@ -67,6 +67,16 @@ class CategoryFeatureGenerator(AbstractFeatureGenerator):
                 If fewer than `minimum_cat_count` values are missing, no new category is added and missing values are
                 instead assigned to the rarest surviving category, so as not to create a category below the minimum count.
                 If no category satisfies `minimum_cat_count` and `maximum_num_cat`, missing values are left as NaN.
+    keep_ordered : bool, default True
+        How a feature that is an ordered category (`pd.CategoricalDtype(ordered=True)`) is treated.
+        Only valid if stateful_categories=True.
+        If True, the feature stays ordered and keeps all of its categories in their order:
+        `cat_order`, `minimum_cat_count` and `maximum_num_cat` do not apply to it. A category of an order that is rare
+        in the training data, or absent from it, still says where the other categories stand, so the integer values
+        that `minimize_memory` assigns are the positions in the order.
+        `fillna` works as for other features: 'mode' and 'rare' choose among the categories that satisfy
+        `minimum_cat_count` and `maximum_num_cat`, and the dedicated category of 'rare' is added as the last one.
+        If False, the feature is treated like an unordered category and is not ordered after the transform.
     **kwargs :
         Refer to :class:`AbstractFeatureGenerator` documentation for details on valid key word arguments.
     """
@@ -79,10 +89,13 @@ class CategoryFeatureGenerator(AbstractFeatureGenerator):
         minimum_cat_count: int = 2,
         maximum_num_cat: int = None,
         fillna: str = None,
+        keep_ordered: bool = True,
         **kwargs,
     ):
         super().__init__(**kwargs)
         self._stateful_categories = stateful_categories
+        self._keep_ordered = keep_ordered
+        self._ordered_features: set = set()
         if minimum_cat_count is not None and minimum_cat_count < 1:
             minimum_cat_count = None
         if cat_order not in ["original", "alphanumeric", "count"]:
@@ -104,6 +117,7 @@ class CategoryFeatureGenerator(AbstractFeatureGenerator):
     def _fit_transform(self, X: DataFrame, **kwargs) -> (DataFrame, dict):
         if self._stateful_categories:
             X_out, self.category_map, self._fillna_map = self._generate_category_map(X=X)
+            self._ordered_features = {column for column in X_out.columns if X_out[column].cat.ordered}
             if self._fillna_map is not None:
                 for column in self._fillna_map:
                     X_out[column] = X_out[column].fillna(self._fillna_map[column])
@@ -133,8 +147,12 @@ class CategoryFeatureGenerator(AbstractFeatureGenerator):
         if self.features_in:
             X_category = dict()
             if self.category_map is not None:
+                # Whether a feature is ordered was decided during fit, so it does not depend on the dtype of `X` here.
+                # A generator pickled without `_ordered_features` keeps taking it from `X` (`ordered=None`).
+                ordered_features = getattr(self, "_ordered_features", None)
                 for column, column_map in self.category_map.items():
-                    X_category[column] = pd.Categorical(X[column], categories=column_map)
+                    ordered = None if ordered_features is None else column in ordered_features
+                    X_category[column] = pd.Categorical(X[column], categories=column_map, ordered=ordered)
                 X_category = DataFrame(X_category, index=X.index)
                 if self._fillna_map is not None:
                     for column, column_map in self._fillna_map.items():
@@ -152,6 +170,8 @@ class CategoryFeatureGenerator(AbstractFeatureGenerator):
         X_category = X.astype("category")
         for column in X_category:
             series = X_category[column]
+            if series.cat.ordered and not self._keep_ordered:
+                series = series.cat.as_unordered()
             categories = series.cat.categories
             codes = series.cat.codes.to_numpy()
             counts = np.bincount(codes[codes >= 0], minlength=len(categories))
@@ -166,7 +186,12 @@ class CategoryFeatureGenerator(AbstractFeatureGenerator):
                 rank_index, rank_counts = rank_index[frequent], rank_counts[frequent]
             if self._maximum_num_cat is not None:
                 rank_index = rank_index[-self._maximum_num_cat :]
-            if self.cat_order == "count" or self._minimum_cat_count is not None or self._maximum_num_cat is not None:
+            if series.cat.ordered:
+                # An ordered category keeps its categories and their order: a category that is rare or absent here
+                # still says where the others stand. `rank_index` holds the categories that satisfy the count rules,
+                # which `fillna` chooses from below.
+                pass
+            elif self.cat_order == "count" or self._minimum_cat_count is not None or self._maximum_num_cat is not None:
                 category_list = list(rank_index)  # category_list in 'count' order
                 if len(category_list) > 1:
                     if self.cat_order == "original":
@@ -191,7 +216,9 @@ class CategoryFeatureGenerator(AbstractFeatureGenerator):
                         # category index is normally backed by, sending integer columns down the
                         # string branch and leaving them with mixed-type categories.
                         if all(isinstance(c, (int, np.integer)) for c in category_list):
-                            fillna_category = max(rank_index) + 1
+                            # `category_list` and not `rank_index`: an ordered feature keeps categories that
+                            # `rank_index` lacks, and the new category must not be one of them.
+                            fillna_category = max(category_list) + 1
                         else:
                             fillna_category = "_NaN_"
                         category_list.append(fillna_category)
@@ -219,6 +246,8 @@ class CategoryFeatureGenerator(AbstractFeatureGenerator):
             for feature in features:
                 if feature in self._fillna_map:
                     self._fillna_map.pop(feature)
+        if getattr(self, "_ordered_features", None):
+            self._ordered_features = self._ordered_features - set(features)
 
     def _more_tags(self):
         return {"feature_interactions": False}
