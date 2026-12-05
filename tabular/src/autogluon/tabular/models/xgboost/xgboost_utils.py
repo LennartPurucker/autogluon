@@ -5,7 +5,7 @@ from scipy.sparse import csr_matrix, hstack
 from sklearn.base import BaseEstimator, TransformerMixin
 
 from autogluon.core.constants import BINARY, MULTICLASS, REGRESSION, SOFTCLASS
-from autogluon.core.metrics import Scorer
+from autogluon.core.metrics import Scorer, compute_metric
 
 from ..tabular_nn.utils.categorical_encoders import OneHotMergeRaresHandleUnknownEncoder
 
@@ -41,34 +41,42 @@ def func_generator(metric: Scorer, problem_type: str):
 
     Returns:
     --------
-    Callable[y_true, y_hat]
+    Callable[y_true, y_hat, sample_weight]
         XGBoost custom metric wrapper function.
+        XGBoost passes `sample_weight` when the evaluated data has weights. The metric is then weighted,
+        or unweighted if the metric does not support sample weights.
     """
     needs_pred_proba = not metric.needs_pred
     sign = -1 if metric.greater_is_better else 1
 
+    def score(y_true, y_hat, sample_weight):
+        # `y_hat` is what the metric needs, so it is passed as both kinds of prediction
+        return sign * compute_metric(
+            y=y_true, metric=metric, y_pred=y_hat, y_pred_proba=y_hat, weights=sample_weight, silent=True
+        )
+
     if needs_pred_proba:
 
-        def custom_metric(y_true, y_hat):
-            return sign * metric(y_true, y_hat)
+        def custom_metric(y_true, y_hat, sample_weight=None):
+            return score(y_true, y_hat, sample_weight)
 
     else:
         if problem_type in [MULTICLASS, SOFTCLASS]:
 
-            def custom_metric(y_true, y_hat):
+            def custom_metric(y_true, y_hat, sample_weight=None):
                 y_hat = y_hat.argmax(axis=1)
-                return sign * metric(y_true, y_hat)
+                return score(y_true, y_hat, sample_weight)
 
         elif problem_type == BINARY:
 
-            def custom_metric(y_true, y_hat):
+            def custom_metric(y_true, y_hat, sample_weight=None):
                 y_hat = np.round(y_hat)
-                return sign * metric(y_true, y_hat)
+                return score(y_true, y_hat, sample_weight)
 
         else:
 
-            def custom_metric(y_true, y_hat):
-                return sign * metric(y_true, y_hat)
+            def custom_metric(y_true, y_hat, sample_weight=None):
+                return score(y_true, y_hat, sample_weight)
 
     # Note: Must include "_" prefix due to xgboost internal metric naming conflicts (e.g. precision)
     custom_metric.__name__ = f"_{metric.name}"

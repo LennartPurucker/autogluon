@@ -116,7 +116,6 @@ class XGBoostModel(AbstractModel):
         verbosity=2,
         **kwargs,
     ):
-        # TODO: utilize sample_weight_val in early-stopping if provided
         start_time = time.time()
         ag_params = self._get_ag_params()
         params = self._get_model_params()
@@ -227,10 +226,15 @@ class XGBoostModel(AbstractModel):
             )
             params["callbacks"] = callbacks
 
+        sample_weight_eval_set = None
         if eval_set is not None:
             # important that val dataset is listed first
             # (since validation_0 is specified in EarlyStoppingCustom callback)
             eval_set = [eval_set["val"]]
+            if sample_weight_val is not None:
+                # The validation rows carry their weights into the metric that early stopping reads,
+                # as they do for LightGBM and CatBoost.
+                sample_weight_eval_set = [sample_weight_val]
 
         from xgboost import XGBClassifier, XGBRegressor
 
@@ -247,7 +251,14 @@ class XGBoostModel(AbstractModel):
                 #  ref: https://github.com/dmlc/xgboost/issues/9791
                 params["verbosity"] = 0
             self.model = model_type(**params)
-            self.model.fit(X=X, y=y, eval_set=eval_set, verbose=False, sample_weight=sample_weight)
+            self.model.fit(
+                X=X,
+                y=y,
+                eval_set=eval_set,
+                verbose=False,
+                sample_weight=sample_weight,
+                sample_weight_eval_set=sample_weight_eval_set,
+            )
 
         if generate_curves:
 
