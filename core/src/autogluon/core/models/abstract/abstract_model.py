@@ -435,6 +435,7 @@ class AbstractModel(ModelBase, Tunable):
         self.compile_time: float | None = None  # Time taken to compile the model in seconds
         self.val_score: float | None = None  # Score with eval_metric (Validation data)
         self._memory_usage_estimate: float | None = None  # Peak training memory usage estimate in bytes
+        self._gpu_memory_usage_estimate: int | None = None  # Peak training VRAM usage estimate in bytes
 
         self._user_params, self._user_params_aux = self._init_user_params(params=hyperparameters)
         # Taken at construction, in the process that launches the fit: a bag ships its fold template
@@ -3544,6 +3545,9 @@ class AbstractModel(ModelBase, Tunable):
             The available memory of the system, in bytes
             If None, available_mem was not calculated.
         """
+        if approx_mem_size_req is not None:
+            # The caller made the estimate: a bag makes one on its template and hands it to every fold model.
+            self._memory_usage_estimate = approx_mem_size_req
         max_memory_usage_ratio = self.params_aux["max_memory_usage_ratio"]
         if max_memory_usage_ratio is None:
             return approx_mem_size_req, available_mem  # Skip memory check
@@ -3631,6 +3635,8 @@ class AbstractModel(ModelBase, Tunable):
         available_mem: int | None
             The available VRAM in bytes (None = not calculated / not detectable).
         """
+        if approx_mem_size_req is not None:
+            self._gpu_memory_usage_estimate = approx_mem_size_req  # the caller made the estimate
         max_memory_usage_ratio = self.params_aux["max_gpu_memory_usage_ratio"]
         if max_memory_usage_ratio is None:
             return approx_mem_size_req, available_mem  # Skip VRAM check
@@ -3749,6 +3755,11 @@ class AbstractModel(ModelBase, Tunable):
             "feature_metadata": self.feature_metadata,
             # 'disk_usage': self.disk_usage(),
             "memory_size": self.get_memory_size(allow_exception=True),  # Memory usage of model in bytes
+            # What the model expected its fit to need at the peak, in bytes: the numbers the memory checks of
+            # the fit held against the machine. None when no estimate was made (a model that was not fit, a fit
+            # whose checks are switched off, or for the GPU a model that defines no estimate or fit on CPU).
+            "memory_usage_estimate": self._memory_usage_estimate,
+            "gpu_memory_usage_estimate": getattr(self, "_gpu_memory_usage_estimate", None),
             "compile_time": self.compile_time if hasattr(self, "compile_time") else None,
             "is_initialized": self.is_initialized(),
             "is_fit": self.is_fit(),

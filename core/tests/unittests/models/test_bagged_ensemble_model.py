@@ -444,6 +444,39 @@ def test_get_memory_size_excludes_children_and_skips_gc(monkeypatch):
         bag.models = models
 
 
+class _EstimatingModel(DummyModel):
+    """A dummy that expects its fit to need 1,000 bytes per row."""
+
+    def _estimate_memory_usage(self, X, **kwargs):
+        return 1000 * len(X)
+
+    def _get_default_auxiliary_params(self):
+        return {**super()._get_default_auxiliary_params(), "max_memory_usage_ratio": 1.0}
+
+
+def test_get_info_reports_the_memory_estimate_of_the_fit():
+    """``get_info`` states what a model expected its fit to need: the fold model's own estimate, or the one
+    its caller made and handed in, as a bag with parallel folds does. A fit without a memory check states none."""
+    n_rows = 60
+    bag = _fit_bag({}, model_base=_EstimatingModel(), k_fold=3, n_rows=n_rows)
+    children = bag.get_info()["children_info"]
+    assert len(children) == 3
+    for child in children.values():
+        assert child["memory_usage_estimate"] == 1000 * (n_rows - n_rows // 3), "estimated on the rows it fit"
+        assert child["gpu_memory_usage_estimate"] is None, "the dummy defines no GPU estimate"
+
+    rng = np.random.default_rng(0)
+    X = pd.DataFrame({"a": rng.normal(size=n_rows), "b": rng.normal(size=n_rows)})
+    y = pd.Series(rng.integers(0, 2, size=n_rows))
+    handed = _EstimatingModel().fit(X=X, y=y, approx_mem_size_req=123_456)
+    assert handed.get_info()["memory_usage_estimate"] == 123_456, "the caller's estimate, not a second one"
+    own = _EstimatingModel().fit(X=X, y=y)
+    assert own.get_info()["memory_usage_estimate"] == 1000 * n_rows
+
+    unchecked = _EstimatingModel(hyperparameters={"ag.max_memory_usage_ratio": None}).fit(X=X, y=y)
+    assert unchecked.get_info()["memory_usage_estimate"] is None, "no check ran, so nothing was estimated"
+
+
 def test_get_info_leaves_out_a_child_without_memory_size(monkeypatch):
     """A child whose pickle fails reports ``memory_size=None`` (``get_memory_size(allow_exception=True)``);
     the bag's totals leave that child out instead of failing on the ``None``."""
