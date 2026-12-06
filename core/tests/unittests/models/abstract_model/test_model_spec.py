@@ -202,6 +202,42 @@ def test_second_statement_through_an_instance_method_is_refused_when_read():
         _TagTwice(path="", name="model")._get_tags()
 
 
+def test_refit_folds_states_that_the_class_can_be_refitted():
+    assert ModelSpec(refit_folds=True).can_refit_full
+    assert ModelSpec().replace(refit_folds=True).can_refit_full
+    assert not ModelSpec().can_refit_full
+    assert not ModelSpec(can_refit_full=True).refit_folds
+
+    class _Spec(AbstractModel):
+        ag_spec = ModelSpec(key="ONCE", name="Once", refit_folds=True)
+
+    class _Older(AbstractModel):
+        """A class without a spec states the bag option alone."""
+
+        _default_ag_args_ensemble_extra = {"refit_folds": True}
+
+    class _OlderOnASpec(AbstractModel):
+        ag_spec = ModelSpec(key="BASE", name="Base")
+
+    class _OlderOnASpecRefits(_OlderOnASpec):
+        _default_ag_args_ensemble_extra = {"refit_folds": True}
+
+    for model_cls in (_Spec, _Older, _OlderOnASpecRefits):
+        assert model_cls(path="", name="model")._get_tags()["can_refit_full"] is True
+        spec = model_cls.get_ag_spec()
+        assert (spec.refit_folds, spec.can_refit_full) == (True, True)
+    assert not _OlderOnASpec(path="", name="model")._get_tags()["can_refit_full"]
+
+    class _Contradicts(AbstractModel):
+        ag_spec = ModelSpec(key="NO", name="No", refit_folds=True)
+
+        def _more_tags(self) -> dict:
+            return {"can_refit_full": False}
+
+    with pytest.raises(TypeError, match="can_refit_full"):
+        _Contradicts(path="", name="model")._get_tags()
+
+
 def test_same_value_stated_twice_is_accepted():
     class _Twice(AbstractModel):
         ag_spec = SPEC

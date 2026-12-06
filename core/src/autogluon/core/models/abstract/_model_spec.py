@@ -85,14 +85,19 @@ class ModelSpec:
     ``ag_args_ensemble``). None states nothing, and a bag then keeps one seed across its folds."""
     refit_folds: bool = False
     """Whether a bag refits one model on all rows right after its folds and predicts with it
-    (``refit_folds`` in ``ag_args_ensemble``)."""
+    (``refit_folds`` in ``ag_args_ensemble``). A class that states it has stated ``can_refit_full``
+    too."""
     can_refit_full: bool = False
     """Whether the model can be fitted again on all rows without validation data (the
-    ``can_refit_full`` tag). Without it, a refit copies a fitted model."""
+    ``can_refit_full`` tag). Without it, a refit copies a fitted model. True for every class with
+    ``refit_folds``, which need not state it."""
 
     def __post_init__(self) -> None:
         if self.problem_types is not None and not isinstance(self.problem_types, tuple):
             object.__setattr__(self, "problem_types", tuple(self.problem_types))
+        if self.refit_folds:
+            # A bag that refits on all rows fits the model on them, so the one statement covers both.
+            object.__setattr__(self, "can_refit_full", True)
 
     def replace(self, **changes: Any) -> Self:
         """A copy with ``changes`` applied; an unknown field raises ``TypeError``."""
@@ -130,7 +135,7 @@ _OTHER_STATEMENTS: dict[str, tuple[str, ...]] = {
     "problem_types": ("_supported_problem_types", "supported_problem_types"),
     **{field: ("_default_ag_args_ensemble_extra", "_get_default_ag_args_ensemble") for field in _BAG_OPTIONS},
     **{field: ("_default_auxiliary_params_extra", "_get_default_auxiliary_params") for field in _LIMITS},
-    "can_refit_full": ("_more_tags",),
+    "can_refit_full": ("_more_tags", "_default_ag_args_ensemble_extra", "_get_default_ag_args_ensemble"),
 }
 
 

@@ -326,11 +326,9 @@ class AbstractModel(ModelBase, Tunable):
 
     def _get_tags(self) -> dict:
         tags = super()._get_tags()
-        if type(self).ag_spec is None:
-            return tags
         # `can_refit_full` is the tag a class can state in `ag_spec`. As for every tag, the statement of
         # the most derived class decides: a spec, or a `_more_tags` that names the tag.
-        for klass in type(self).__mro__:
+        for klass in type(self).__mro__ if type(self).ag_spec is not None else ():
             spec = klass.__dict__.get("ag_spec")
             stated = klass._more_tags(self).get("can_refit_full") if "_more_tags" in klass.__dict__ else None
             if spec is not None:
@@ -343,6 +341,10 @@ class AbstractModel(ModelBase, Tunable):
                 break
             if stated is not None:
                 break
+        # A class whose bags refit on all rows by default (`refit_folds`) is fitted on all rows there, so
+        # that statement is also the tag: with or without a spec, the class does not state it twice.
+        if self._get_default_ag_args_ensemble().get("refit_folds", False):
+            tags["can_refit_full"] = True
         return tags
 
     @classmethod
