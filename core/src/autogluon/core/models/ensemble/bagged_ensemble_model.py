@@ -170,6 +170,8 @@ class BaggedEnsembleModel(AbstractModel):
             # (`AbstractModel._get_default_ag_args_ensemble`).
             "vary_seed_across_folds": False,
             "model_random_seed": 0,
+            # Explicit (train_indices, test_indices) splits to bag on, in place of a splitter's. A split may
+            # name a third array: the indices its child stops early on, which are then in neither other side.
             "custom_splits": None,
             # If True, keep each fold model's out-of-fold predictions on its validation rows apart
             # (`predict_proba_oof_per_fold`), next to the pooled ones (`predict_proba_oof`, unchanged).
@@ -1515,7 +1517,7 @@ class BaggedEnsembleModel(AbstractModel):
             else:
                 cur_kfolds = [(None, list(range(len(X))))] * k
             for i, fold in enumerate(cur_kfolds):
-                _, test_index = fold
+                test_index = fold[1]
                 model = self.load_child(self.models[model_index + i])
                 fi_fold = model.compute_feature_importance(
                     X=X.iloc[test_index, :],

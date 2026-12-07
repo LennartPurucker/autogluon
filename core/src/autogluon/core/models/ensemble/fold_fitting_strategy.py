@@ -73,6 +73,16 @@ class AbstractFoldFittingStrategy:
         """
 
 
+def fold_sides(fold) -> tuple[ndarray, ndarray, ndarray]:
+    """The rows of a fold: the ones a child is fit on, the ones it is validated on, and the ones it stops early on.
+
+    A child's out-of-fold predictions are on the validation rows. It stops early on the same rows, unless the
+    fold names a third set of rows for that (`custom_splits` with three indices per split).
+    """
+    train_index, val_index = fold[0], fold[1]
+    return train_index, val_index, fold[2] if len(fold) == 3 else val_index
+
+
 class FoldFittingStrategy(AbstractFoldFittingStrategy):
     """
     Provides some default implementation for AbstractFoldFittingStrategy
@@ -212,7 +222,7 @@ class FoldFittingStrategy(AbstractFoldFittingStrategy):
     def _add_fold_oof(self, pred_proba: ndarray, fold_ctx: dict):
         """Add a fold's predictions on its validation rows to the out-of-fold totals, and keep them apart by fold
         when the bag keeps them per fold."""
-        _, val_index = fold_ctx["fold"]
+        _, val_index, _ = fold_sides(fold_ctx["fold"])
         self.oof_pred_proba[val_index] += pred_proba
         self.oof_pred_model_repeats[val_index] += 1
         if self.oof_per_fold is not None:
@@ -334,7 +344,7 @@ class FoldFittingStrategy(AbstractFoldFittingStrategy):
         fold, folds_finished, folds_left, folds_to_fit, is_last_fold, model_name_suffix, _ = self._get_fold_properties(
             fold_ctx
         )
-        _, val_index = fold
+        _, val_index, _ = fold_sides(fold)
         X_val_fold = self.X.iloc[val_index, :]
         y_val_fold = self.y.iloc[val_index]
         # Check to avoid unnecessarily predicting and saving a model
@@ -441,9 +451,9 @@ class SequentialLocalFoldFittingStrategy(FoldFittingStrategy):
         fold, folds_finished, folds_left, folds_to_fit, is_last_fold, model_name_suffix, random_seed = (
             self._get_fold_properties(fold_ctx)
         )
-        train_index, val_index = fold
-        X_fold, X_val_fold = self.X.iloc[train_index, :], self.X.iloc[val_index, :]
-        y_fold, y_val_fold = self.y.iloc[train_index], self.y.iloc[val_index]
+        train_index, _, stop_index = fold_sides(fold)
+        X_fold, X_stop_fold = self.X.iloc[train_index, :], self.X.iloc[stop_index, :]
+        y_fold, y_stop_fold = self.y.iloc[train_index], self.y.iloc[stop_index]
         fold_model = copy.deepcopy(model_base)
         fold_model.name = f"{fold_model.name}{model_name_suffix}"
         fold_model.set_contexts(os.path.join(self.bagged_ensemble_model.path, fold_model.name))
@@ -451,14 +461,14 @@ class SequentialLocalFoldFittingStrategy(FoldFittingStrategy):
         is_pseudo = self.X_pseudo is not None and self.y_pseudo is not None
         if self.sample_weight is not None:
             kwargs_fold["sample_weight"] = self.sample_weight[train_index]
-            kwargs_fold["sample_weight_val"] = self.sample_weight[val_index]
+            kwargs_fold["sample_weight_val"] = self.sample_weight[stop_index]
 
             if is_pseudo:
                 # TODO: Add support for sample_weight when pseudo is present
                 raise Exception("Sample weights given, but not used due to pseudo labelled data being given.")
             else:
                 kwargs_fold["sample_weight"] = self.sample_weight[train_index]
-                kwargs_fold["sample_weight_val"] = self.sample_weight[val_index]
+                kwargs_fold["sample_weight_val"] = self.sample_weight[stop_index]
 
         if random_seed is not None:
             kwargs_fold["random_seed"] = random_seed
@@ -480,8 +490,8 @@ class SequentialLocalFoldFittingStrategy(FoldFittingStrategy):
         fold_model.fit(
             X=X_fold,
             y=y_fold,
-            X_val=X_val_fold,
-            y_val=y_val_fold,
+            X_val=X_stop_fold,
+            y_val=y_stop_fold,
             time_limit=time_limit_fold,
             num_cpus=num_cpus,
             num_gpus=num_gpus,
@@ -620,7 +630,7 @@ def _ray_fit(
     fold, folds_finished, folds_left, folds_to_fit, is_last_fold, model_name_suffix, _ = (
         FoldFittingStrategy._get_fold_properties(fold_ctx)
     )
-    train_index, val_index = fold
+    train_index, val_index, stop_index = fold_sides(fold)
     fold_model = copy.deepcopy(model_base)
     fold_model.name = f"{fold_model.name}{model_name_suffix}"
     fold_model_local_save_path = os.path.join(bagged_ensemble_model_path, fold_model.name)
@@ -637,8 +647,8 @@ def _ray_fit(
                 y_pseudo = pickle.load(y_pseudo_f)
         is_pseudo = True
 
-    X_fold, X_val_fold = X.iloc[train_index, :], X.iloc[val_index, :]
-    y_fold, y_val_fold = y.iloc[train_index], y.iloc[val_index]
+    X_fold, X_val_fold, X_stop_fold = X.iloc[train_index, :], X.iloc[val_index, :], X.iloc[stop_index, :]
+    y_fold, y_val_fold, y_stop_fold = y.iloc[train_index], y.iloc[val_index], y.iloc[stop_index]
     if is_pseudo:
         logger.log(15, f"{len(X_pseudo)} extra rows of pseudolabeled data added to training set for {fold_model.name}")
         X_fold = pd.concat([X_fold, X_pseudo], axis=0, ignore_index=True)
@@ -647,8 +657,8 @@ def _ray_fit(
         fold_model.fit(
             X=X_fold,
             y=y_fold,
-            X_val=X_val_fold,
-            y_val=y_val_fold,
+            X_val=X_stop_fold,
+            y_val=y_stop_fold,
             time_limit=time_limit_fold,
             **resources,
             **kwargs_fold,
@@ -1160,7 +1170,7 @@ class ParallelFoldFittingStrategy(FoldFittingStrategy):
         fold, folds_finished, folds_left, folds_to_fit, is_last_fold, model_name_suffix, random_seed = (
             self._get_fold_properties(fold_ctx)
         )
-        train_index, val_index = fold
+        train_index, _, stop_index = fold_sides(fold)
         fold_ctx_ref = self.ray.put(fold_ctx)
         save_bag_folds = self.save_folds
         kwargs_fold = kwargs.copy()
@@ -1176,7 +1186,7 @@ class ParallelFoldFittingStrategy(FoldFittingStrategy):
                 raise Exception("Sample weights given, but not used due to pseudo labelled data being given.")
             else:
                 kwargs_fold["sample_weight"] = self.sample_weight[train_index]
-                kwargs_fold["sample_weight_val"] = self.sample_weight[val_index]
+                kwargs_fold["sample_weight_val"] = self.sample_weight[stop_index]
         if random_seed is not None:
             kwargs_fold["random_seed"] = random_seed
         pg = self.ray.util.get_current_placement_group()

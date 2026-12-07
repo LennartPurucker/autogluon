@@ -64,6 +64,8 @@ class CVSplitter:
         custom_splits: sklearn-like splits or None, default None
             If specified, these splits will be used instead of any other.
                 The splits are passed as list of tuples of train/test indices (as np.ndarrays).
+            A tuple may hold a third array: the indices a model stops early on. They are in neither
+            of the other two, so the test indices of the split are rows the model has not seen in any way.
             The number of folds and repeats must be align with the values passed
             in `n_splits` and `n_repeats` for consistency.
         """
@@ -124,11 +126,12 @@ class CVSplitter:
                 f"n_splits * n_repeats = {self.n_splits} * {self.n_repeats} = {n_expected}."
             )
             for i, split in enumerate(self.custom_splits):
-                assert len(split) == 2, (
-                    f"custom_splits[{i}] must be a 2-element (train_indices, test_indices) "
-                    f"sequence, but has {len(split)} element(s)."
+                assert len(split) in (2, 3), (
+                    f"custom_splits[{i}] must be a 2-element (train_indices, test_indices) or a 3-element "
+                    f"(train_indices, test_indices, early_stopping_indices) sequence, "
+                    f"but has {len(split)} element(s)."
                 )
-                train_idx, test_idx = split
+                train_idx, test_idx = split[0], split[1]
                 assert len(train_idx) > 0, f"custom_splits[{i}] has an empty training set."
                 assert len(test_idx) > 0, f"custom_splits[{i}] has an empty test set."
                 train_set, test_set = set(train_idx), set(test_idx)
@@ -137,6 +140,14 @@ class CVSplitter:
                     f"({len(train_set & test_set)} shared positional index(es))."
                 )
                 all_indices = train_set | test_set
+                if len(split) == 3:
+                    stop_set = set(split[2])
+                    assert len(stop_set) > 0, f"custom_splits[{i}] has an empty early-stopping set."
+                    assert len(stop_set & all_indices) == 0, (
+                        f"custom_splits[{i}]: early-stopping indices overlap the train or test indices "
+                        f"({len(stop_set & all_indices)} shared positional index(es))."
+                    )
+                    all_indices |= stop_set
                 assert min(all_indices) >= 0 and max(all_indices) < n_samples, (
                     f"custom_splits[{i}]: indices must be positional (0..{n_samples - 1}), "
                     f"but found range [{min(all_indices)}, {max(all_indices)}]."
@@ -144,7 +155,7 @@ class CVSplitter:
             if all(isinstance(idx, np.ndarray) for split in self.custom_splits for idx in split):
                 return self.custom_splits
             # other sequences (e.g. lists) as index arrays, like the splitters' folds
-            return [(np.asarray(train_idx), np.asarray(test_idx)) for train_idx, test_idx in self.custom_splits]
+            return [tuple(np.asarray(idx) for idx in split) for split in self.custom_splits]
 
         splitter = self._splitter
         if isinstance(splitter, (RepeatedStratifiedKFold, StratifiedKFold)):

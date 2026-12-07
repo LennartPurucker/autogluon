@@ -748,3 +748,58 @@ def test_oof_per_fold_with_custom_splits_given_as_lists():
     per_fold = _assert_rows_match_the_folds(bag, X, y)
     for (rows, _), (_, val) in zip(per_fold, custom_splits):
         np.testing.assert_array_equal(rows, val)
+
+
+class _SidesDummyModel(DummyModel):
+    """A DummyModel that keeps the rows it was fit on, the rows it was handed to stop on and their weights."""
+
+    def _fit(self, X, y, X_val=None, y_val=None, sample_weight=None, sample_weight_val=None, **kwargs):
+        self.fit_rows = X.index.to_numpy()
+        self.stop_rows = X_val.index.to_numpy()
+        self.stop_weights = sample_weight_val
+        super()._fit(X=X, y=y, **kwargs)
+
+
+@pytest.mark.parametrize("strategy", ["sequential_local", "parallel_local"])
+def test_a_child_stops_on_the_third_rows_of_a_custom_split_and_is_validated_on_the_second(strategy, tmp_path):
+    """With three indices per split, a child sees its early-stopping rows in fit and its validation rows never.
+
+    The out-of-fold predictions are on the validation rows, as with two indices per split.
+    """
+    if strategy == "parallel_local":
+        pytest.importorskip("ray")
+    n_rows = 30
+    X = pd.DataFrame({"a": np.arange(n_rows, dtype=float)})
+    y = pd.Series([0, 1] * (n_rows // 2))
+    weights = np.arange(n_rows, dtype=float) + 1.0
+    rows = np.arange(n_rows)
+    # Fold k validates the rows with remainder k of 3 and stops on a part of the others.
+    splits = [
+        (rows[(rows % 3 != k) & (rows % 6 != k + 1)], rows[rows % 3 == k], rows[rows % 6 == k + 1]) for k in range(3)
+    ]
+
+    bagged = BaggedEnsembleModel(
+        model_base=_SidesDummyModel(),
+        path=str(tmp_path / "bag"),
+        hyperparameters={"custom_splits": splits, "fold_fitting_strategy": strategy},
+    )
+    bagged.fit(X=X, y=y, k_fold=3, sample_weight=weights)
+
+    for name, (fit_rows, val_rows, stop_rows) in zip(bagged.models, splits):
+        child = bagged.load_child(name)
+        np.testing.assert_array_equal(np.sort(child.fit_rows), fit_rows)
+        np.testing.assert_array_equal(np.sort(child.stop_rows), stop_rows)
+        np.testing.assert_array_equal(child.stop_weights, weights[stop_rows])
+        assert not set(val_rows) & (set(child.fit_rows) | set(child.stop_rows))
+    oof = np.asarray(bagged.predict_proba_oof(), dtype=float)
+    assert not np.isnan(oof).any(), "every row is a validation row of one fold"
+
+    pairs = [(fit, val) for fit, val, _ in splits]
+    plain = BaggedEnsembleModel(
+        model_base=_SidesDummyModel(),
+        path=str(tmp_path / "plain"),
+        hyperparameters={"custom_splits": pairs, "fold_fitting_strategy": "sequential_local"},
+    )
+    plain.fit(X=X, y=y, k_fold=3)
+    for name, (_, val_rows) in zip(plain.models, pairs):
+        np.testing.assert_array_equal(np.sort(plain.load_child(name).stop_rows), val_rows)

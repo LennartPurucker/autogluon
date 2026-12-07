@@ -42,6 +42,20 @@ class TestCustomSplitsReturnValue:
         result = cv.split(X, y)
         assert result is splits
 
+    def test_a_split_keeps_its_early_stopping_rows(self):
+        splits = [
+            (np.arange(0, 4), np.arange(4, 8), np.arange(8, 10)),
+            ([4, 5, 6, 7], [8, 9], [0, 1, 2, 3]),  # plain lists
+        ]
+        cv = CVSplitter(n_splits=2, n_repeats=1, custom_splits=splits)
+        X, y = _make_data(10)
+
+        result = cv.split(X, y)
+
+        assert [len(split) for split in result] == [3, 3]
+        assert all(isinstance(idx, np.ndarray) for split in result for idx in split)
+        np.testing.assert_array_equal(result[1][2], np.arange(0, 4))
+
     def test_lists_are_returned_as_arrays(self):
         splits = [(train.tolist(), test.tolist()) for train, test in _two_fold_splits(10)]
         cv = CVSplitter(n_splits=2, n_repeats=1, custom_splits=splits)
@@ -102,11 +116,32 @@ class TestCustomSplitsAssertions:
         with pytest.raises(AssertionError, match="n_repeats"):
             cv.split(X, y)
 
-    def test_split_not_two_elements(self):
-        bad = [(np.arange(5), np.arange(5, 10), np.array([]))]  # 3-element tuple
+    def test_split_not_two_or_three_elements(self):
+        X, y = _make_data(10)
+        for bad in ([(np.arange(5),)], [(np.arange(3), np.arange(3, 6), np.arange(6, 8), np.arange(8, 10))]):
+            cv = CVSplitter(n_splits=1, n_repeats=1, custom_splits=bad)
+            with pytest.raises(AssertionError, match="2-element"):
+                cv.split(X, y)
+
+    def test_empty_early_stopping_set(self):
+        bad = [(np.arange(5), np.arange(5, 10), np.array([], dtype=int))]
         cv = CVSplitter(n_splits=1, n_repeats=1, custom_splits=bad)
         X, y = _make_data(10)
-        with pytest.raises(AssertionError, match="2-element"):
+        with pytest.raises(AssertionError, match="empty early-stopping set"):
+            cv.split(X, y)
+
+    def test_early_stopping_rows_overlap_another_side(self):
+        X, y = _make_data(10)
+        for stop in (np.array([0, 9]), np.array([4, 5])):  # one row of the train side, one of the test side
+            cv = CVSplitter(n_splits=1, n_repeats=1, custom_splits=[(np.arange(0, 4), np.arange(5, 9), stop)])
+            with pytest.raises(AssertionError, match="early-stopping indices overlap"):
+                cv.split(X, y)
+
+    def test_out_of_range_early_stopping_index(self):
+        bad = [(np.arange(0, 4), np.arange(4, 8), np.array([8, 10]))]
+        cv = CVSplitter(n_splits=1, n_repeats=1, custom_splits=bad)
+        X, y = _make_data(10)
+        with pytest.raises(AssertionError, match="positional"):
             cv.split(X, y)
 
     def test_empty_train_set(self):
