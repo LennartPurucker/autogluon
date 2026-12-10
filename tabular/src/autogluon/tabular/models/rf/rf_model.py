@@ -8,6 +8,7 @@ import time
 
 import numpy as np
 import pandas as pd
+from joblib import effective_n_jobs
 from packaging.version import parse as parse_version
 
 from autogluon.common.features.types import R_BOOL, R_CATEGORY, R_FLOAT, R_INT
@@ -196,23 +197,45 @@ class RFModel(AbstractModel):
         n_estimators_test = min(4, max(1, math.floor(n_estimators_minimum / 5)))
 
         X = self.preprocess(X, y=y)
-        n_estimator_increments = [n_estimators_final]
 
         num_trees_per_estimator = self._get_num_trees_per_estimator()
         bytes_per_estimator = num_trees_per_estimator * len(X) / 60000 * 1e6  # Underestimates by 3x on ExtraTrees
         expected_memory_usage = self._expected_mem_usage(n_estimators_final, bytes_per_estimator)
 
+        # A forest cannot be stopped inside a fit, so its first trees tell how many fit into the memory and the
+        # time. `test_memory` and `test_time` are the trees after which the fit stops to look.
+        test_memory = None
         if n_estimators_final > n_estimators_test * 2:
             if self.problem_type == MULTICLASS:
-                n_estimator_increments = [n_estimators_test, n_estimators_final]
-                params["warm_start"] = True
+                test_memory = n_estimators_test
             else:
                 if expected_memory_usage > (
                     0.05 * max_memory_usage_ratio
                 ):  # Somewhat arbitrary, consider finding a better value, should it scale by cores?
                     # Causes ~10% training slowdown, so try to avoid if memory is not an issue
-                    n_estimator_increments = [n_estimators_test, n_estimators_final]
-                    params["warm_start"] = True
+                    test_memory = n_estimators_test
+        test_time = None
+        threads = 1
+        threads_shared = False
+        if time_limit is not None:
+            # The trees are fit one per thread, and at most the CPUs of this fit are threads of its own. Fewer
+            # trees than that take about as long as one tree each, so the time is tested on one such round of
+            # new trees, up to the fewest trees a forest may have.
+            threads = effective_n_jobs(params["n_jobs"])
+            if isinstance(num_cpus, int) and 0 < num_cpus < threads:
+                # More threads than CPUs, as in a fold that is fit next to others: the trees advance together.
+                threads, threads_shared = num_cpus, True
+            test_time = n_estimators_test
+            if threads > n_estimators_test:
+                test_time = min((test_memory or 0) + threads, n_estimators_minimum)
+            if test_time >= n_estimators_final:
+                test_time = test_memory  # the forest is one round: its time is read where its memory is, if at all
+        n_estimator_increments = sorted({n for n in (test_memory, test_time) if n is not None})
+        n_estimator_increments.append(n_estimators_final)
+        index_memory = None if test_memory is None else 0
+        index_time = None if test_time is None else len(n_estimator_increments) - 2
+        if len(n_estimator_increments) > 1:
+            params["warm_start"] = True
 
         params["n_estimators"] = n_estimator_increments[0]
         if self._daal:
@@ -223,19 +246,22 @@ class RFModel(AbstractModel):
 
         model = model_cls(**params)
 
-        time_train_start = time.time()
+        n_estimators_ideal = n_estimators_final
+        n_estimators_kept = 0  # the trees a fit starts from
         for i, n_estimators in enumerate(n_estimator_increments):
             if i != 0:
+                if n_estimators <= model.n_estimators:
+                    break  # the trees of the tests are all there is memory or time for
                 if params.get("warm_start", False):
+                    n_estimators_kept = model.n_estimators
                     model.n_estimators = n_estimators
                 else:
                     params["n_estimators"] = n_estimators
                     model = model_cls(**params)
+            time_fit_start = time.time()
             model = model.fit(X, y, sample_weight=sample_weight)
-            if (i == 0) and (len(n_estimator_increments) > 1):
-                time_elapsed = max(
-                    time.time() - time_train_start, 0.001
-                )  # avoid it being too small and being truncated to 0
+            time_fit = max(time.time() - time_fit_start, 0.001)  # avoid it being too small and being truncated to 0
+            if i == index_memory:
                 model_size_bytes = 0
                 for estimator in model.estimators_:  # Uses far less memory than pickling the entire forest at once
                     model_size_bytes += sys.getsizeof(pickle.dumps(estimator))
@@ -258,25 +284,43 @@ class RFModel(AbstractModel):
                         f"\tWarning: Reducing model 'n_estimators' from {n_estimators_final} -> {n_estimators_ideal} due to low memory. Expected memory usage reduced from {round(model_memory_ratio * 100, 2)}% -> {round(ideal_memory_ratio * 100, 2)}% of available memory..."
                     )
 
-                if time_limit is not None:
-                    time_expected = time_train_start - time_start + (time_elapsed * n_estimators_ideal / n_estimators)
-                    n_estimators_time = math.floor(
-                        (time_limit - time_train_start + time_start) * n_estimators / time_elapsed
+            if i == index_time:
+                # The trees to come and the time left are counted in rounds of one tree per thread: in whole
+                # rounds, unless the threads are shared.
+                trees_tested = n_estimators - n_estimators_kept
+                n_estimators_kept = n_estimators if params.get("warm_start", False) else 0
+                trees_to_come = n_estimators_ideal - n_estimators_kept
+                if trees_tested >= threads:
+                    rounds_tested = trees_tested / threads
+                    time_per_round = time_fit / (rounds_tested if threads_shared else math.ceil(rounds_tested))
+                else:
+                    # Fewer trees than threads were fit together. A round to come that has more trees counts
+                    # as that much slower, as if the idle threads added nothing, which is on the safe side.
+                    time_per_round = time_fit * max(1.0, min(threads, trees_to_come) / trees_tested)
+                rounds_needed = (
+                    max(trees_to_come / threads, 1.0) if threads_shared else math.ceil(trees_to_come / threads)
+                )
+                time_used = time.time() - time_start
+                time_expected = time_used + time_per_round * rounds_needed
+                rounds_left = max((time_limit - time_used) / time_per_round, 0)
+                if not threads_shared or rounds_left < 1:  # trees that are fit together take the time of one
+                    rounds_left = math.floor(rounds_left)
+                # Without a warm start the trees of the test are a forest too, when no larger one fits.
+                n_estimators_time = max(n_estimators, n_estimators_kept + math.floor(rounds_left * threads))
+                if n_estimators_time < n_estimators_minimum or time_used > time_limit:
+                    logger.warning(
+                        f"\tWarning: Model is expected to require {round(time_expected, 1)}s to train, which exceeds the maximum time limit of {round(time_limit, 1)}s, skipping model..."
                     )
-                    if n_estimators_time < n_estimators_ideal:
-                        if n_estimators_time < n_estimators_minimum:
-                            logger.warning(
-                                f"\tWarning: Model is expected to require {round(time_expected, 1)}s to train, which exceeds the maximum time limit of {round(time_limit, 1)}s, skipping model..."
-                            )
-                            raise TimeLimitExceeded
-                        logger.warning(
-                            f"\tWarning: Reducing model 'n_estimators' from {n_estimators_ideal} -> {n_estimators_time} due to low time. Expected time usage reduced from {round(time_expected, 1)}s -> {round(time_limit, 1)}s..."
-                        )
-                        n_estimators_ideal = n_estimators_time
+                    raise TimeLimitExceeded
+                if n_estimators_time < n_estimators_ideal:
+                    logger.warning(
+                        f"\tWarning: Reducing model 'n_estimators' from {n_estimators_ideal} -> {n_estimators_time} due to low time. Expected time usage reduced from {round(time_expected, 1)}s -> {round(time_limit, 1)}s..."
+                    )
+                    n_estimators_ideal = n_estimators_time
 
-                for j in range(len(n_estimator_increments)):
-                    if n_estimator_increments[j] > n_estimators_ideal:
-                        n_estimator_increments[j] = n_estimators_ideal
+            for j in range(len(n_estimator_increments)):
+                if n_estimator_increments[j] > n_estimators_ideal:
+                    n_estimator_increments[j] = n_estimators_ideal
         self.model = model
         self.params_trained["n_estimators"] = self.model.n_estimators
 
