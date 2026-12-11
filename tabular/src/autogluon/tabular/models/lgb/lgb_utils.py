@@ -177,8 +177,8 @@ class QuantileBooster:
         # of the rows of its leaves, in buffers it frees again, and the trees of a booster that is kept
         # next to the training of the next level come to lie between them: the memory glibc holds grows
         # with every level then. Measured with LightGBM alone on 2 million rows, 8 threads and 19 levels of
-        # 300 trees: 181 bytes per row above the dataset after the last level with the boosters kept, and
-        # 68 with their text.
+        # 300 trees, in bytes per row above the dataset after the last level, in two sets of runs: 181 and
+        # 79 to 90 with the boosters kept, 68 and 61 with their text.
         trained = {}
         for q in self.quantile_levels:
             # The boosters of all levels train on the same datasets, which LightGBM builds for the first of

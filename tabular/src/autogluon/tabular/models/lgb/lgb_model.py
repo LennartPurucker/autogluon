@@ -79,16 +79,41 @@ _ROW_BYTES_PER_TREE_PYTHON_METRIC_ROW = 64
 # What a fit holds beyond another one where LightGBM renews the output of the leaves of each tree from the
 # residuals of their rows: a fit for quantiles, and the objectives below. Every thread copies the residuals
 # of the rows of its leaves into a buffer (8 to 12 bytes per row), and glibc keeps what a thread freed for
-# its next buffer, up to twice the largest one and no more than 64 MiB. Measured with LightGBM alone above
-# a regression fit, at the peak of 300 trees per level: 75 bytes per row with 8 threads, 121 with 16 and
-# 281 with 32 on 1 to 2 million rows, 47 with 8 threads on 8 million rows (47 MB per thread), and nothing
-# with one thread. Only as many threads as a tree has leaves renew one.
+# its next buffer, no more than 64 MiB. Measured with LightGBM alone above a regression fit on 1 to 2
+# million rows, in bytes per row, in two sets of runs: 0 and 10 with one thread, 75 and 46 to 55 with 8, 121
+# and 66 to 80 with 16, 281 and 102 to 165 with 32; on 8 million rows with 8 threads 47 and 23. The terms
+# below count 40, 96, 160 and 288. Only as many threads as a tree has leaves renew one.
 _ROW_BYTES_LEAF_RENEWAL = 32
-_LEAF_RENEWAL_BYTES_PER_THREAD_AND_ROW = 16
+_LEAF_RENEWAL_BYTES_PER_THREAD_AND_ROW = 8
 _LEAF_RENEWAL_BYTES_PER_THREAD_MAX = 64 * 2**20
+# LightGBM reads the name of an objective in lower case and without the blanks after it.
 _OBJECTIVES_THAT_RENEW_LEAVES = frozenset(
     {"quantile", "regression_l1", "l1", "mean_absolute_error", "mae", "mape", "mean_absolute_percentage_error"}
 )
+# What a fit holds more per row and tree of an iteration where the objective is computed in Python: the
+# soft labels of a softclass problem (`lgb_utils.softclass_lgbobj`), or a function passed as `objective`.
+# The function gets the scores as doubles and works on copies of them (the probabilities, the gradient,
+# the hessian and what they are made from), next to the soft labels as doubles.
+_ROW_BYTES_PER_TREE_PYTHON_OBJECTIVE = 48
+# What a fit holds for its model. The booster that trains keeps every tree with room for `num_leaves`
+# leaves, 93 to 112 bytes each, however many leaves the tree has. At its end `lgb.train` writes the trees up
+# to the best iteration as text and reads them back, next to that booster and the data: the text is about
+# 100 bytes per leaf a tree has, and the conversion holds several copies of it. Measured for fits that keep
+# 2,000 to 10,000 trees of 2 to 255 leaves: 475 to 540 bytes per leaf and 2.4 kB per tree above a fit of few
+# trees; with LightGBM alone 246 per leaf and 10.5 kB per tree above the booster.
+_MODEL_BYTES_PER_LEAF_SET = 100
+_MODEL_BYTES_PER_LEAF = 500
+_MODEL_BYTES_PER_TREE = 3_000
+# A booster that is kept next to the one above: a level of a fit for quantiles that is not the one being
+# trained, and the first booster of a `dart_retrain`. While the others train it is a pickle (the text). The
+# most is held when the model is saved after the fit, which a fold of a bag does with its data still held:
+# every booster is loaded then, with the leaves its trees have (117 to 133 bytes per leaf measured), next
+# to its text for the pickle. Measured for fits of 9 to 99 levels that were saved: 230 bytes per leaf and
+# 1.2 kB per tree.
+_MODEL_BYTES_PER_LEAF_KEPT = 260
+_MODEL_BYTES_PER_TREE_KEPT = 1_500
+# The rounds counted for the model: a fit of more rounds is expected to stop early.
+_MODEL_ROUNDS_COUNTED = DEFAULT_NUM_BOOST_ROUND
 # The levels counted for a quantile problem where the caller of the estimate does not say how many there are.
 _QUANTILE_LEVELS_UNKNOWN = 9
 # What LightGBM keeps per cell for the linear models of `linear_tree`: the value as a float.
@@ -342,6 +367,11 @@ def _is_number(value: object) -> bool:
     return isinstance(value, (int, float, np.integer, np.floating)) and not isinstance(value, bool)
 
 
+def _is_count(value: object) -> bool:
+    """A number that can be read as a count: not NaN and not infinite."""
+    return _is_number(value) and bool(np.isfinite(value))
+
+
 def _probe_values(X: DataFrame, kept: list[int], category: list[int], levels: dict | None = None) -> np.ndarray:
     """`_NONZERO_PROBE_ROWS` rows of the columns `kept` (positions) as LightGBM reads their values, in a
     float64 array: a category column (the places `category` in `kept`) by its codes, and a missing value as
@@ -491,6 +521,7 @@ class LGBModel(AbstractModel):
             # the metrics of the learning curves are computed on the rows of the fit too
             "metric_on_fit_rows": bool(self._get_ag_params().get("generate_curves", False)),
             "num_quantile_levels": self._num_quantile_levels(),
+            "soft_labels": self.problem_type == SOFTCLASS,
             # the CPUs of a fit are those the caller of the estimate passes
             "num_cpus": None,
         }
@@ -567,27 +598,50 @@ class LGBModel(AbstractModel):
         """The arguments of the estimate that an initialized model passes
         (`_estimate_memory_usage_static_kwargs`), with the case that holds more where a caller leaves one
         out or passes None: a metric that runs in Python, and `_QUANTILE_LEVELS_UNKNOWN` levels for a
-        quantile problem (no level for another problem type). `num_cpus` are the CPUs of the fit, where
-        the caller has them (a fit passes its arguments)."""
+        quantile problem (no level for another problem type), and soft labels for a softclass problem.
+        `num_cpus` are the CPUs of the fit, where the caller has them (a fit passes its arguments); without
+        them the estimate counts every CPU the process may use."""
         metric_in_python = kwargs.get("metric_in_python")
         levels = kwargs.get("num_quantile_levels")
         if levels is None:
             levels = _QUANTILE_LEVELS_UNKNOWN if kwargs.get("problem_type") == QUANTILE else 0
+        soft_labels = kwargs.get("soft_labels")
         return {
             "metric_in_python": True if metric_in_python is None else bool(metric_in_python),
             "metric_on_fit_rows": bool(kwargs.get("metric_on_fit_rows", False)),
             "num_quantile_levels": max(int(levels), 0),
+            "soft_labels": kwargs.get("problem_type") == SOFTCLASS if soft_labels is None else bool(soft_labels),
             "num_cpus": kwargs.get("num_cpus"),
         }
 
     @staticmethod
     def _num_threads(hyperparameters: dict, num_cpus: object = None) -> int:
         """The threads LightGBM trains with: `num_threads` where it is set, else the CPUs of the fit, else
-        every CPU of the machine."""
-        for value in (hyperparameters.get("num_threads"), num_cpus):
-            if _is_number(value) and value > 0:
-                return int(value)
+        every CPU the process may use. LightGBM reads a `num_threads` of 0 or below as every CPU, whatever
+        the CPUs of the fit are."""
+        num_threads = hyperparameters.get("num_threads")
+        if _is_count(num_threads):
+            return int(num_threads) if num_threads > 0 else ResourceManager.get_cpu_count()
+        if _is_count(num_cpus) and num_cpus > 0:
+            return int(num_cpus)
         return ResourceManager.get_cpu_count()
+
+    @staticmethod
+    def _samples_with_rows(kwargs: dict) -> list[tuple[DataFrame, int]]:
+        """`X_sample_next` as pairs of a sample and the rows of its frame; an entry that is not such a
+        pair, or one of a frame without rows, is left out."""
+        samples = kwargs.get("X_sample_next")
+        if not isinstance(samples, (list, tuple)):
+            return []
+        return [
+            (entry[0], int(entry[1]))
+            for entry in samples
+            if isinstance(entry, (list, tuple))
+            and len(entry) == 2
+            and isinstance(entry[0], DataFrame)
+            and _is_count(entry[1])
+            and entry[1] > 0
+        ]
 
     @staticmethod
     def _rows_next_to_the_fit(fit_kwargs: dict) -> int:
@@ -621,6 +675,45 @@ class LGBModel(AbstractModel):
             "construction_mem_usage": frames + max(held["peak"], binned + next_to_the_fit),
             "training_mem_usage": frames + binned + binned_next,
         }
+
+    @staticmethod
+    def _min_data_in_leaf(hyperparameters: dict) -> int:
+        """The rows LightGBM asks a leaf to have, with the aliases of the parameter and its default of 20;
+        a value that is no count is read as 1, which gives a tree the most leaves."""
+        names = ("min_data_in_leaf", "min_data_per_leaf", "min_data", "min_child_samples", "min_samples_leaf")
+        given = [hyperparameters[name] for name in names if name in hyperparameters]
+        if not given:
+            return 20
+        return max(int(given[0]), 1) if _is_count(given[0]) else 1
+
+    @staticmethod
+    def _num_leaves(hyperparameters: dict) -> object:
+        """The leaves a tree can have: `num_leaves` where it is set, else the largest of its aliases that
+        is a count and of the default of 31."""
+        if "num_leaves" in hyperparameters:
+            return hyperparameters["num_leaves"]
+        names = ("num_leaf", "max_leaves", "max_leaf", "max_leaf_nodes")
+        return max([hyperparameters[name] for name in names if _is_count(hyperparameters.get(name))] + [31])
+
+    @staticmethod
+    def _num_boost_round(hyperparameters: dict) -> int:
+        """The rounds a fit can train: `num_boost_round` or one of the names LightGBM reads in place of
+        it, the largest where several are set, and the default of a fit where none is a count."""
+        names = (
+            "num_boost_round",
+            "num_iterations",
+            "num_iteration",
+            "n_iter",
+            "num_tree",
+            "num_trees",
+            "num_round",
+            "num_rounds",
+            "nrounds",
+            "n_estimators",
+            "max_iter",
+        )
+        given = [hyperparameters[name] for name in names if _is_count(hyperparameters.get(name))]
+        return max(int(max(given)), 0) if given else DEFAULT_NUM_BOOST_ROUND
 
     @staticmethod
     def _bin_parameters(hyperparameters: dict | None) -> dict:
@@ -670,7 +763,7 @@ class LGBModel(AbstractModel):
         if num_samples_val is None:
             # the frames, or else the rows that the samples of the frames come with
             num_samples_val = cls._rows_next_to_the_fit(kwargs) or sum(
-                rows for _, rows in kwargs.get("X_sample_next") or ()
+                rows for _, rows in cls._samples_with_rows(kwargs)
             )
         val_share = num_samples_val / num_samples if num_samples else 0
         parameters = cls._bin_parameters(hyperparameters)
@@ -686,7 +779,7 @@ class LGBModel(AbstractModel):
         else:
             dtypes_before = kwargs.get("dtypes_before")
             held_next = None
-            samples_next = [(sample, rows) for sample, rows in kwargs.get("X_sample_next") or () if rows]
+            samples_next = cls._samples_with_rows(kwargs)
             held, stored_sparse = _dataset_construction(
                 X_sample, rows=num_samples, dtypes_before=dtypes_before, **parameters
             )
@@ -729,6 +822,7 @@ class LGBModel(AbstractModel):
         metric_on_fit_rows: bool = False,
         num_quantile_levels: int = 0,
         num_cpus: int | None = None,
+        soft_labels: bool = False,
     ) -> int:
         """
         Utility method to avoid code duplication
@@ -755,8 +849,22 @@ class LGBModel(AbstractModel):
         is a fit that is not for quantiles) and a fit with an objective in `_OBJECTIVES_THAT_RENEW_LEAVES`
         hold `_ROW_BYTES_LEAF_RENEWAL` more per row, and `_LEAF_RENEWAL_BYTES_PER_THREAD_AND_ROW` per row of
         the fit and thread, up to `_LEAF_RENEWAL_BYTES_PER_THREAD_MAX` per thread, for as many threads as a
-        tree has leaves at the most (`_num_threads` with ``num_cpus``). A fit for quantiles keeps the trees
-        of one booster per level.
+        tree has leaves at the most (`_num_threads` with ``num_cpus``).
+
+        An objective that is computed in Python (``soft_labels``, which the estimate of an initialized
+        model passes for a softclass problem, or a function as `objective`) holds
+        `_ROW_BYTES_PER_TREE_PYTHON_OBJECTIVE` more per row of the fit and tree. A softclass problem has
+        a tree per class in every iteration, also with two classes.
+
+        The model counts with what the end of `lgb.train` and the save of the model after the fit hold
+        for it, for the rounds of the fit up to
+        `_MODEL_ROUNDS_COUNTED` (`_num_boost_round`): the booster that trained, with
+        `_MODEL_BYTES_PER_LEAF_SET` per leaf a tree may have (`num_leaves`), and its text, with
+        `_MODEL_BYTES_PER_TREE` per tree and `_MODEL_BYTES_PER_LEAF` per leaf, where a tree has no more
+        leaves than the rows of the fit give it (`min_data_in_leaf` rows per leaf). A fit for quantiles
+        keeps one booster per level, and the levels after the first count `_MODEL_BYTES_PER_TREE_KEPT` per
+        tree and `_MODEL_BYTES_PER_LEAF_KEPT` per leaf, as does the first booster of a `dart_retrain`. A
+        fit that keeps more than `_MODEL_ROUNDS_COUNTED` rounds holds more than is counted.
         """
         if hyperparameters is None:
             hyperparameters = {}
@@ -766,13 +874,14 @@ class LGBModel(AbstractModel):
         data_mem_usage_bytes = (
             data_mem_usage * 5 + data_mem_usage / 4 * num_classes
         )  # TODO: Extremely crude approximation, can be vastly improved
-        n_trees_per_estimator = num_classes if num_classes > 2 else 1
+        n_trees_per_estimator = num_classes if num_classes > (1 if soft_labels else 2) else 1
         row_mem_usage = (num_samples + num_samples_val) * _ROW_BYTES
-        num_leaves = hyperparameters.get("num_leaves", 31)
-        objective = hyperparameters.get("objective")  # a function or a search space is no name
-        if num_quantile_levels or (isinstance(objective, str) and objective in _OBJECTIVES_THAT_RENEW_LEAVES):
+        num_leaves = cls._num_leaves(hyperparameters)
+        objective = hyperparameters.get("objective")  # a search space is neither a name nor a function
+        objective_name = objective.rstrip().lower() if isinstance(objective, str) else None
+        if num_quantile_levels or objective_name in _OBJECTIVES_THAT_RENEW_LEAVES:
             threads = cls._num_threads(hyperparameters, num_cpus)
-            if _is_number(num_leaves):
+            if _is_count(num_leaves):
                 threads = min(threads, max(int(num_leaves), 1))
             row_mem_usage += (num_samples + num_samples_val) * _ROW_BYTES_LEAF_RENEWAL + threads * min(
                 _LEAF_RENEWAL_BYTES_PER_THREAD_AND_ROW * num_samples, _LEAF_RENEWAL_BYTES_PER_THREAD_MAX
@@ -787,6 +896,8 @@ class LGBModel(AbstractModel):
             )
         else:
             row_mem_usage_per_tree = num_samples * _ROW_BYTES_PER_TREE_PYTHON_METRIC
+        if soft_labels or callable(objective):
+            row_mem_usage_per_tree += num_samples * _ROW_BYTES_PER_TREE_PYTHON_OBJECTIVE
         data_mem_usage_bytes = max(
             data_mem_usage_bytes,
             construction_mem_usage + row_mem_usage,
@@ -809,7 +920,19 @@ class LGBModel(AbstractModel):
         mem_size_estimators = (
             n_estimators_min * mem_size_per_estimator
         )  # memory estimate after fitting up to 5000 estimators
-        mem_size_estimators *= max(num_quantile_levels, 1)  # a booster per level
+        if _is_count(num_leaves):
+            leaves_set = max(int(num_leaves), 1)
+            leaves = leaves_set
+            if num_samples:
+                leaves = min(leaves, max(num_samples // cls._min_data_in_leaf(hyperparameters), 1))
+            trees = min(cls._num_boost_round(hyperparameters), _MODEL_ROUNDS_COUNTED) * n_trees_per_estimator
+            # the booster that trained, and its text while `lgb.train` writes it and reads it back
+            trained = trees * leaves_set * _MODEL_BYTES_PER_LEAF_SET
+            converted = trees * (_MODEL_BYTES_PER_TREE + leaves * _MODEL_BYTES_PER_LEAF)
+            mem_size_estimators = max(mem_size_estimators, trained + converted)
+            # the boosters kept next to it: the other levels of a fit for quantiles, the first of a retrain
+            kept = max(num_quantile_levels - 1, 0) + bool(hyperparameters.get("dart_retrain"))
+            mem_size_estimators += kept * trees * (_MODEL_BYTES_PER_TREE_KEPT + leaves * _MODEL_BYTES_PER_LEAF_KEPT)
 
         # Fixed overhead of a LightGBM fit (library init, threading buffers): measured
         # ~25-40 MB regardless of data size; without it small fits are underestimated 3-10x.

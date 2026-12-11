@@ -4,6 +4,11 @@ found from, and the copies of the frame. While it trains: the binned data, the c
 
 from __future__ import annotations
 
+import gc
+import time
+import types
+import weakref
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -21,8 +26,33 @@ GENERATOR_FRAMES = lgb_model._GENERATOR_FRAMES
 LEVEL = lgb_model._CATEGORY_LEVEL_BYTES
 SPARSE_VALUE = lgb_model._SPARSE_BIN_BYTES_PER_VALUE
 RENEWAL, RENEWAL_PER_THREAD = lgb_model._ROW_BYTES_LEAF_RENEWAL, lgb_model._LEAF_RENEWAL_BYTES_PER_THREAD_AND_ROW
-# the trees of a booster as the estimate counts them: up to 5,000 of 31 leaves with 100 bytes each
-BOOSTER = 5_000 * 31 * 100
+TREE, LEAF_SET, LEAF = (
+    lgb_model._MODEL_BYTES_PER_TREE,
+    lgb_model._MODEL_BYTES_PER_LEAF_SET,
+    lgb_model._MODEL_BYTES_PER_LEAF,
+)
+TREE_KEPT, LEAF_KEPT = lgb_model._MODEL_BYTES_PER_TREE_KEPT, lgb_model._MODEL_BYTES_PER_LEAF_KEPT
+PYTHON_OBJECTIVE = lgb_model._ROW_BYTES_PER_TREE_PYTHON_OBJECTIVE
+
+
+def _model(rows: int = 0, leaves: int = 31, rounds: int = 10_000, trees: int = 1, per_leaf: int = 20) -> int:
+    """The booster of a fit as the estimate counts it: its trees with room for `leaves` leaves while it
+    trains, and what the end of `lgb.train` holds for the leaves the trees have, which are no more than the
+    rows of the fit give them."""
+    has = min(leaves, max(rows // per_leaf, 1)) if rows else leaves
+    return rounds * trees * (TREE + leaves * LEAF_SET + has * LEAF)
+
+
+def _kept(leaves: int = 31, rounds: int = 10_000) -> int:
+    """A further level of a fit for quantiles, of trees that have `leaves` leaves."""
+    return rounds * (TREE_KEPT + leaves * LEAF_KEPT)
+
+
+# the booster of a fit of 10,000 rounds and 31 leaves a tree, and a further level of a fit for quantiles
+BOOSTER = _model()
+KEPT = _kept()
+# the frames of most of these tests have 200 rows, which give a tree 10 leaves and not 31
+FEWER_LEAVES = _model() - _model(ROWS)
 
 
 def dense_bytes(X: pd.DataFrame) -> int:
@@ -208,7 +238,7 @@ def test_a_frame_of_narrow_columns_is_estimated_by_its_dense_array():
     X, _ = FRAMES["uint8 and one float64"]
     data = get_approximate_df_mem_usage(X).sum()
     estimate = LGBModel._estimate_memory_usage_static(X=X)
-    without = LGBModel._estimate_memory_usage_common(num_features=X.shape[1], data_mem_usage=data)
+    without = LGBModel._estimate_memory_usage_common(num_features=X.shape[1], data_mem_usage=data) - FEWER_LEAVES
     held = _construction(X)
     assert held == X.shape[0] * X.shape[1] * 9 + bin_sample_bytes(X) + 2 * data + ROWS * ROW
     assert held > data * 5.25
@@ -220,7 +250,7 @@ def test_a_frame_of_float64_columns_keeps_its_estimate_or_nearly():
     third is zero. Where no value is zero the sample of the bins adds a little."""
     X = _frame(**_narrow("float64"))
     data = get_approximate_df_mem_usage(X).sum()
-    without = LGBModel._estimate_memory_usage_common(num_features=X.shape[1], data_mem_usage=data)
+    without = LGBModel._estimate_memory_usage_common(num_features=X.shape[1], data_mem_usage=data) - FEWER_LEAVES
     assert LGBModel._estimate_memory_usage_static(X=X) == without
     assert without < LGBModel._estimate_memory_usage_static(X=X + 1) < 1.1 * without
 
@@ -583,6 +613,9 @@ def test_a_category_of_a_frame_next_to_the_fit_is_read_with_the_levels_of_the_fi
     # a level the data of the fit does not have, and a missing value
     assert bins(["z"] * rows, ["z", "a"]) == bins([None] * rows, ["a", "b", "c"]) == rows * SPARSE_VALUE
     assert bins(["a"] * (rows // 2) + ["z"] * (rows // 2), ["z", "a"]) == rows * SPARSE_VALUE // 2
+    # a category in the data of the fit only counts every cell of a frame next to it, also the zeros
+    zeros = pd.DataFrame({"c": np.zeros(rows, dtype="uint8")})
+    assert dataset_construction_bytes(zeros, stored_sparse=stored_sparse)["bins"] == rows * SPARSE_VALUE
     # where a missing value is the one that is not stored, a level the data of the fit does not have is one too
     mostly_missing = pd.DataFrame({"c": pd.Categorical([None] * 1_800 + ["b", "c"] * 100, dtype=of_the_fit)})
     stored_sparse = columns_stored_sparse(mostly_missing)
@@ -668,6 +701,32 @@ def test_a_sample_of_the_frames_next_to_the_fit_is_read_on_the_path_with_a_sampl
     assert estimate(num_samples_val=None) == estimate(num_samples_val=0) < rows_only
     halves = [(full.iloc[:ROWS], rows // 2), (fit.iloc[:ROWS], rows // 2)]
     assert rows_only < estimate(X_sample_next=halves) < estimate(X_sample_next=[(full.iloc[:ROWS], rows)])
+    assert estimate(num_samples_val=None, X_sample_next=halves) == estimate(X_sample_next=halves)
+    uneven = [(full.iloc[:ROWS], rows // 4), (fit.iloc[:ROWS], rows - rows // 4)]
+    assert estimate(num_samples_val=None, X_sample_next=uneven) == estimate(X_sample_next=uneven)
+    assert estimate(X_sample_next=uneven) < estimate(X_sample_next=halves)
+    # an entry that is no pair of a frame and its rows is left out
+    sample = full.iloc[:ROWS]
+    odd_entries = [
+        [(None, 5)],
+        [(sample, None)],
+        [(sample, "500")],
+        [(sample, True)],
+        [(sample, float("inf"))],
+        [(sample, float("nan"))],
+        [(sample, -5)],
+        [(sample, rows, 1)],
+        [(sample.to_numpy(), rows)],
+        [sample],
+        "xy",
+        5,
+        {"a": 1},
+    ]
+    for odd in odd_entries:
+        assert estimate(X_sample_next=odd) == rows_only, odd
+        assert estimate(num_samples_val=None, X_sample_next=odd) == estimate(num_samples_val=0), odd
+    assert estimate(X_sample_next=[(None, 5), (sample, rows)]) == estimate(X_sample_next=[(sample, rows)])
+    assert estimate(X_sample_next=[(sample, float(rows))]) == estimate(X_sample_next=[(sample, rows)])
     # without a sample of every frame the rows count like those of the fit
     for samples in [None, [], [(full.iloc[:ROWS], rows // 2)], [(full.iloc[:ROWS], 0)]]:
         assert estimate(X_sample_next=samples) == rows_only
@@ -775,7 +834,7 @@ def test_narrow_columns_that_are_not_zero_are_estimated_above_their_dense_array(
     held = dataset_construction_bytes(X)
     assert held["dense"] + held["bins"] == ROWS * 31 * 9 and held["sample"] == ROWS * 31 * PER_VALUE
     data = get_approximate_df_mem_usage(X).sum()
-    without = LGBModel._estimate_memory_usage_common(num_features=X.shape[1], data_mem_usage=data)
+    without = LGBModel._estimate_memory_usage_common(num_features=X.shape[1], data_mem_usage=data) - FEWER_LEAVES
     added = ROWS * 31 * (9 + PER_VALUE) + 2 * data + ROWS * ROW
     assert LGBModel._estimate_memory_usage_static(X=X) - without == pytest.approx(added - data * 5.25, abs=2)
 
@@ -786,7 +845,7 @@ def test_the_estimate_never_goes_below_the_one_without_the_frame_terms():
         dtypes = rng.choice(["uint8", "bool", "int16", "float32", "float64", "int64"], size=rng.integers(1, 12))
         X = _frame(**{f"c{i}": rng.integers(0, 3, size=ROWS).astype(dtype) for i, dtype in enumerate(dtypes)})
         data = get_approximate_df_mem_usage(X).sum()
-        without = LGBModel._estimate_memory_usage_common(num_features=X.shape[1], data_mem_usage=data)
+        without = LGBModel._estimate_memory_usage_common(num_features=X.shape[1], data_mem_usage=data) - FEWER_LEAVES
         assert LGBModel._estimate_memory_usage_static(X=X) >= without
 
 
@@ -809,7 +868,7 @@ def test_a_model_estimates_with_the_frame_it_is_fitted_on(tmp_path):
     )
     assert _construction(X) > data * 5.25 + data / 4 * 2
     assert model.estimate_memory_usage(X=X, y=y) - without == pytest.approx(
-        _construction(X) - (data * 5 + data / 4 * 2), abs=2
+        _construction(X) - (data * 5 + data / 4 * 2) - FEWER_LEAVES, abs=2
     )
 
 
@@ -1117,6 +1176,45 @@ def test_the_model_with_preprocessing_of_its_own_keeps_its_estimate():
     assert with_rows > shape_only
 
 
+def test_the_model_with_preprocessing_of_its_own_passes_what_it_knows(tmp_path, monkeypatch):
+    """`PrepLGBModel` estimates from the shape its generators give the frame. Its levels, its learning curves
+    and the CPUs of the caller reach the estimate as they do for `LGBModel`."""
+    from autogluon.tabular.models.tabprep.prep_lgb_model import PrepLGBModel
+
+    rng = np.random.default_rng(0)
+    X = pd.DataFrame(rng.random((400, 3)), columns=list("abc"))
+    y = X["a"] + pd.Series(rng.random(400))
+    seen = []
+    common = LGBModel._estimate_memory_usage_common.__func__
+
+    def recording(cls, **kwargs):
+        seen.append(kwargs)
+        return common(cls, **kwargs)
+
+    monkeypatch.setattr(LGBModel, "_estimate_memory_usage_common", classmethod(recording))
+    estimates = {}
+    for levels in [[0.5], [0.1, 0.5, 0.9]]:
+        model = PrepLGBModel(
+            path=str(tmp_path / str(len(levels))),
+            name="p",
+            problem_type="quantile",
+            eval_metric="pinball_loss",
+            hyperparameters={"ag.quantile_levels": levels},
+        )
+        model.initialize(X=X, y=y)
+        del seen[:]
+        estimates[len(levels)] = model.estimate_memory_usage(X=X, y=y, num_cpus=2)
+        (kwargs,) = seen
+        assert (kwargs["num_quantile_levels"], kwargs["num_cpus"]) == (len(levels), 2)
+        assert (kwargs["num_samples"], kwargs["metric_in_python"], kwargs["metric_on_fit_rows"]) == (400, True, False)
+        # a keyword of the caller comes first
+        del seen[:]
+        model.estimate_memory_usage(X=X, y=y, num_cpus=2, num_quantile_levels=7, metric_on_fit_rows=True)
+        assert (seen[0]["num_quantile_levels"], seen[0]["metric_on_fit_rows"]) == (7, True)
+    # the factor of the Prep model on the two further levels; 400 rows give a tree 20 leaves
+    assert estimates[3] - estimates[1] == 2 * (2 * _kept(20))
+
+
 def _multiclass(X: pd.DataFrame, tmp_path, eval_metric: str, hyperparameters: dict | None = None) -> LGBModel:
     y = pd.Series(np.arange(len(X)) % 30)
     model = LGBModel(
@@ -1253,8 +1351,8 @@ def test_a_keyword_of_the_caller_comes_before_what_the_model_knows(tmp_path, gen
     in_python = model.estimate_memory_usage(X=X, y=y, metric_in_python=True)
     assert in_python - estimate == rows * 30 * (ROW_PER_TREE - ROW_PER_TREE_OF_LIGHTGBM)
     with_levels = model.estimate_memory_usage(X=X, y=y, num_quantile_levels=2, num_cpus=3)
-    # the rows, three threads, and the trees of a second booster with the 30 trees of an iteration
-    assert with_levels - estimate == rows * (RENEWAL + 3 * RENEWAL_PER_THREAD) + 30 * BOOSTER
+    # the rows, three threads, and the trees of a second level with the 30 trees of an iteration
+    assert with_levels - estimate == rows * (RENEWAL + 3 * RENEWAL_PER_THREAD) + 30 * KEPT
 
 
 @pytest.mark.parametrize("generator", [{}, GENERATOR], ids=["frame", "sample"])
@@ -1338,6 +1436,7 @@ def test_an_initialized_model_estimates_with_where_its_metric_is_computed(
         "metric_in_python": in_python,
         "metric_on_fit_rows": curves,
         "num_quantile_levels": 0,
+        "soft_labels": False,
         "num_cpus": None,
     }
     seen = {}
@@ -1390,11 +1489,12 @@ def test_a_model_without_a_metric_of_lightgbm_for_its_problem_counts_the_metric_
 @pytest.mark.parametrize("generator", [{}, GENERATOR], ids=["frame", "sample"])
 def test_a_fit_that_renews_its_leaves_holds_more_per_row_and_thread(tmp_path, monkeypatch, generator):
     """For a quantile objective LightGBM renews the leaf outputs of each tree from the residuals of the rows of
-    its leaves, in a buffer per thread that glibc keeps. Measured with LightGBM alone above a regression fit, at
-    the peak of 300 trees per level: 75 bytes per row with 8 threads, 121 with 16 and 281 with 32, and 47 MB per
-    thread on 8 million rows. A fit for quantiles keeps a booster per level. The model passes the number of its
-    levels on, and the caller the CPUs of the fit."""
-    assert (RENEWAL, RENEWAL_PER_THREAD, lgb_model._LEAF_RENEWAL_BYTES_PER_THREAD_MAX) == (32, 16, 64 * 2**20)
+    its leaves, in a buffer per thread that glibc keeps. Measured with LightGBM alone above a regression fit, in
+    bytes per row in two sets of runs: 75 and 46 to 55 with 8 threads, 121 and 66 to 80 with 16, 281 and 102 to
+    165 with 32, where the terms count 96, 160 and 288. A fit for quantiles keeps a booster per level. The model
+    passes the number of its levels on, and the caller the CPUs of the fit."""
+    assert (RENEWAL, RENEWAL_PER_THREAD, lgb_model._LEAF_RENEWAL_BYTES_PER_THREAD_MAX) == (32, 8, 64 * 2**20)
+    assert [RENEWAL + threads * RENEWAL_PER_THREAD for threads in (1, 8, 16, 32)] == [40, 96, 160, 288]
     monkeypatch.setattr(lgb_model.ResourceManager, "get_cpu_count", staticmethod(lambda: 6))
     fit, val = 100_000, 20_000
 
@@ -1406,18 +1506,55 @@ def test_a_fit_that_renews_its_leaves_holds_more_per_row_and_thread(tmp_path, mo
     rows = RENEWAL * (fit + val)
     for levels in [1, 3, 19]:
         assert more(num_quantile_levels=levels, num_cpus=4) == rows + 4 * RENEWAL_PER_THREAD * fit + (
-            (levels - 1) * BOOSTER
+            (levels - 1) * KEPT
         )
     assert more(num_quantile_levels=0, num_cpus=4) == 0 == more(num_cpus=4)
+
+    def no_rows(**kwargs: object) -> int:
+        return LGBModel._estimate_memory_usage_common(num_features=0, data_mem_usage=0, num_cpus=1, **kwargs)
+
+    overhead = no_rows() - BOOSTER
+    assert overhead == 50e6
+    for levels in [0, 1, 2, 19]:  # a booster per level
+        assert no_rows(num_quantile_levels=levels) == overhead + BOOSTER + (max(levels, 1) - 1) * KEPT
+    # a tree of a level has no more leaves than the rows of the fit give it
+    wide_trees = {"num_leaves": 1024}
+
+    def trees(num_samples: int, **hyperparameters: object) -> int:
+        common = {"num_features": 0, "data_mem_usage": 0, "num_cpus": 1, "num_samples": num_samples}
+        hyperparameters = {**wide_trees, **hyperparameters}
+        return LGBModel._estimate_memory_usage_common(
+            **common, num_quantile_levels=3, hyperparameters=hyperparameters
+        ) - LGBModel._estimate_memory_usage_common(**common, num_quantile_levels=1, hyperparameters=hyperparameters)
+
+    assert no_rows(num_quantile_levels=3, hyperparameters=wide_trees) == (
+        overhead + _model(leaves=1024) + 2 * _kept(1024)
+    )
+    assert trees(1_000_000) == 2 * _kept(1024)
+    assert trees(1_000) == 2 * _kept(1_000 // 20), "20 rows per leaf, the default of LightGBM"
+    assert trees(1_000, min_child_samples=5) == trees(1_000, min_data_in_leaf=5) == 2 * _kept(200)
+    assert trees(1_000, min_data_in_leaf=5, min_child_samples=500) == 2 * _kept(200), "the name before its alias"
+    for one_row_per_leaf in [0, 1, -3, "auto", None, float("nan")]:
+        assert trees(1_000, min_data_in_leaf=one_row_per_leaf) == 2 * _kept(1_000), one_row_per_leaf
+    assert trees(10) == 2 * _kept(1), "a tree has a leaf"
+    assert trees(1_000, num_leaves=-1) == 2 * _kept(1), "a tree has a leaf"
+    assert trees(1_000, num_boost_round=100) == 2 * _kept(50, rounds=100)
     # the threads: `num_threads`, else the CPUs of the fit, else those of the machine
     per_thread = RENEWAL_PER_THREAD * fit
     assert more(num_quantile_levels=1, num_cpus=1) == rows + per_thread
     assert more(num_quantile_levels=1, num_cpus=8, hyperparameters={"num_threads": 2}) == rows + 2 * per_thread
     for unknown in [{}, {"num_cpus": None}, {"num_cpus": 0}, {"num_cpus": "auto"}, {"num_cpus": True}]:
         assert more(num_quantile_levels=1, **unknown) == rows + 6 * per_thread, unknown
-    for not_set in [0, -1, None]:
+    # LightGBM reads a `num_threads` of 0 or below as every CPU, whatever the CPUs of the fit are
+    for every_cpu in [0, -1, np.int64(0), -1.0]:
+        hyperparameters = {"num_threads": every_cpu}
+        assert more(num_quantile_levels=1, num_cpus=8, hyperparameters=hyperparameters) == rows + 6 * per_thread
+        assert more(num_quantile_levels=1, num_cpus=2, hyperparameters=hyperparameters) == rows + 6 * per_thread
+    for not_set in [None, "auto", True, float("nan"), float("inf")]:
         hyperparameters = {"num_threads": not_set}
         assert more(num_quantile_levels=1, num_cpus=8, hyperparameters=hyperparameters) == rows + 8 * per_thread
+    for no_count in [float("nan"), float("inf"), -float("inf")]:
+        assert more(num_quantile_levels=1, num_cpus=no_count) == rows + 6 * per_thread
     assert LGBModel._num_threads({"num_threads": np.int64(5)}, 8) == 5 and LGBModel._num_threads({}, 8.0) == 8
     # a tree has no more leaves to renew than `num_leaves`, one per thread at the most
     assert more(num_quantile_levels=1, num_cpus=64) == rows + 31 * per_thread
@@ -1425,16 +1562,28 @@ def test_a_fit_that_renews_its_leaves_holds_more_per_row_and_thread(tmp_path, mo
         more(hyperparameters={"num_leaves": 4})
     )
     assert few_leaves == rows + 4 * per_thread
+    for no_leaf in [1, 0, -5]:  # a tree has a leaf
+        hyperparameters = {"num_leaves": no_leaf}
+        assert more(num_quantile_levels=1, num_cpus=64, hyperparameters=hyperparameters) - (
+            more(hyperparameters=hyperparameters)
+        ) == (rows + per_thread)
     # glibc keeps no more than 64 MiB per thread
     large = 10_000_000
     kept = _rows_only(num_samples=large, num_quantile_levels=1, num_cpus=8) - _rows_only(num_samples=large)
     assert kept == RENEWAL * large + 8 * 64 * 2**20 < RENEWAL * large + 8 * RENEWAL_PER_THREAD * large
     # the objectives that renew the leaves of a regression
-    assert lgb_model._OBJECTIVES_THAT_RENEW_LEAVES >= {"quantile", "l1", "regression_l1", "mae", "mape"}
-    for objective in ["l1", "regression_l1", "mae", "mape", "quantile"]:
+    names = {"quantile", "regression_l1", "l1", "mean_absolute_error", "mae", "mape", "mean_absolute_percentage_error"}
+    assert lgb_model._OBJECTIVES_THAT_RENEW_LEAVES == names
+    for objective in sorted(names):
         assert more(num_cpus=4, hyperparameters={"objective": objective}) == rows + 4 * per_thread, objective
-    for objective in ["regression", "l2", "huber", None, ["l1"], lambda preds, train_data: None]:
+    # LightGBM reads a name in lower case and without the blanks after it; with a blank before it, it trains
+    # a plain regression
+    for objective in ["MAE", "L1", "Quantile", "MAPE", "l1 ", "l1\n", "Regression_L1  "]:
+        assert more(num_cpus=4, hyperparameters={"objective": objective}) == rows + 4 * per_thread, objective
+    for objective in ["regression", "l2", "huber", "REGRESSION", "l1x", " l1", "\tmape", None, ["l1"]]:
         assert more(num_cpus=4, hyperparameters={"objective": objective}) == 0, objective
+    # a function as the objective is computed in Python, on copies of the scores of the rows of the fit
+    assert more(num_cpus=4, hyperparameters={"objective": lambda preds, train_data: None}) == fit * PYTHON_OBJECTIVE
 
     X = pd.DataFrame((np.arange(fit * 2).reshape(fit, 2) % 3 + 1).astype("uint8"), columns=["a", "b"])
     y = pd.Series(np.linspace(0, 1, fit))
@@ -1457,10 +1606,11 @@ def test_a_fit_that_renews_its_leaves_holds_more_per_row_and_thread(tmp_path, mo
             "metric_in_python": False,
             "metric_on_fit_rows": False,
             "num_quantile_levels": levels,
+            "soft_labels": False,
             "num_cpus": None,
         }
         estimates[levels] = model.estimate_memory_usage(X=X, y=y, num_cpus=4)
-        assert estimates[levels] - estimates[0] == fit * (RENEWAL + 4 * RENEWAL_PER_THREAD) + (levels - 1) * BOOSTER
+        assert estimates[levels] - estimates[0] == fit * (RENEWAL + 4 * RENEWAL_PER_THREAD) + (levels - 1) * KEPT
         # without the CPUs of the fit, those of the machine
         assert model.estimate_memory_usage(X=X, y=y) - estimates[levels] == 2 * per_thread
     # the levels of a model can be an array, as a predictor passes them
@@ -1479,7 +1629,7 @@ def test_a_fit_that_renews_its_leaves_holds_more_per_row_and_thread(tmp_path, mo
         ),
     ]:
         assert static(num_quantile_levels=None) == static(problem_type="regression") == static() == static(num_cpus=4)
-        nine = fit * (RENEWAL + 6 * RENEWAL_PER_THREAD) + 8 * BOOSTER
+        nine = fit * (RENEWAL + 6 * RENEWAL_PER_THREAD) + 8 * KEPT
         assert static(num_quantile_levels=9) - static() == nine
         assert static(num_quantile_levels=9) - static(num_quantile_levels=9, num_cpus=4) == 2 * per_thread
         # a quantile problem without the number of its levels counts nine of them
@@ -1534,15 +1684,17 @@ def test_a_fit_estimates_with_its_validation_data_and_its_cpus(tmp_path, monkeyp
 def test_a_call_that_leaves_out_what_a_model_knows_is_estimated_for_the_case_that_holds_more():
     """The public static estimate and the estimate of a bag in distributed mode pass the problem type and no
     metric, and the Prep models pass the frames next to the fit and not their rows."""
-    assert LGBModel._what_a_model_knows({}) == {
+    unknown = {
         "metric_in_python": True,
         "metric_on_fit_rows": False,
         "num_quantile_levels": 0,
+        "soft_labels": False,
         "num_cpus": None,
     }
+    assert LGBModel._what_a_model_knows({}) == unknown
     assert LGBModel._what_a_model_knows(
         {"metric_in_python": None, "metric_on_fit_rows": None, "num_quantile_levels": None, "problem_type": "quantile"}
-    ) == {"metric_in_python": True, "metric_on_fit_rows": False, "num_quantile_levels": 9, "num_cpus": None}
+    ) == {**unknown, "num_quantile_levels": 9}
     assert LGBModel._what_a_model_knows(
         {
             "metric_in_python": False,
@@ -1551,7 +1703,12 @@ def test_a_call_that_leaves_out_what_a_model_knows_is_estimated_for_the_case_tha
             "problem_type": "quantile",
             "num_cpus": 4,
         }
-    ) == {"metric_in_python": False, "metric_on_fit_rows": True, "num_quantile_levels": 3, "num_cpus": 4}
+    ) == {**unknown, "metric_in_python": False, "metric_on_fit_rows": True, "num_quantile_levels": 3, "num_cpus": 4}
+    # a softclass problem has soft labels, where the caller does not say otherwise
+    assert LGBModel._what_a_model_knows({"problem_type": "softclass"}) == {**unknown, "soft_labels": True}
+    assert LGBModel._what_a_model_knows({"problem_type": "softclass", "soft_labels": None})["soft_labels"] is True
+    assert LGBModel._what_a_model_knows({"problem_type": "softclass", "soft_labels": False})["soft_labels"] is False
+    assert LGBModel._what_a_model_knows({"problem_type": "multiclass", "soft_labels": 1})["soft_labels"] is True
     fit = 100_000
     X = pd.DataFrame(np.ones((fit, 2), dtype="uint8"), columns=["a", "b"])
     y = pd.Series(np.linspace(0, 1, fit))
@@ -1567,7 +1724,7 @@ def test_a_call_that_leaves_out_what_a_model_knows_is_estimated_for_the_case_tha
         assert static(num_classes=30) - static(num_classes=30, metric_in_python=False) == fit * 30 * (44 - 24)
     public = LGBModel.estimate_memory_usage_static(X=X, y=y, problem_type="quantile", num_cpus=4)
     assert public - LGBModel.estimate_memory_usage_static(X=X, y=y, problem_type="regression") == (
-        fit * (RENEWAL + 4 * RENEWAL_PER_THREAD) + 8 * BOOSTER
+        fit * (RENEWAL + 4 * RENEWAL_PER_THREAD) + 8 * KEPT
     )
     # the frames next to the fit in place of their rows, as the Prep models pass them
     for lite in [
@@ -1626,18 +1783,25 @@ def test_the_boosters_of_the_quantile_levels_train_on_one_dataset(monkeypatch):
     monkeypatch.setattr(lgb.Dataset, "construct", recording)
     given = arguments()
     booster = QuantileBooster(quantile_levels=levels)
-    kept_while_training = []
+    kept_while_training, alive_while_training, trained = [], [], []
     train = lgb.train
 
     def training(**kwargs):
+        gc.collect()
         kept_while_training.append(len(booster.model_dict))
-        return train(**kwargs)
+        alive_while_training.append(sum(reference() is not None for reference in trained))
+        of_the_level = train(**kwargs)
+        trained.append(weakref.ref(of_the_level))
+        return of_the_level
 
     monkeypatch.setattr(lgb, "train", training)
     assert booster.fit(**given) is booster
     monkeypatch.setattr(lgb, "train", train)
     # no booster of a level is held while another level trains: they are built when all are trained
     assert kept_while_training == [0, 0, 0] and list(booster.model_dict) == levels
+    assert alive_while_training == [0, 0, 0], "a trained booster is held as its pickle, not as a booster"
+    gc.collect()
+    assert not any(reference() is not None for reference in trained), "the boosters of the fit are loaded ones"
     assert len(built) == 2 and {id(dataset) for dataset in built} == {
         id(given["train_set"]),
         id(given["valid_sets"][0]),
@@ -1659,10 +1823,11 @@ def test_the_boosters_of_the_quantile_levels_train_on_one_dataset(monkeypatch):
     assert (booster.best_iteration, booster.current_iteration()) == (0, 20)
 
 
-def test_a_fit_for_quantiles_that_runs_out_of_time_keeps_no_booster():
+def test_a_fit_for_quantiles_that_runs_out_of_time_keeps_no_booster(monkeypatch):
     import lightgbm as lgb
 
     from autogluon.core.utils.exceptions import TimeLimitExceeded
+    from autogluon.tabular.models.lgb import lgb_utils
     from autogluon.tabular.models.lgb.lgb_utils import QuantileBooster
 
     rng = np.random.default_rng(0)
@@ -1686,3 +1851,169 @@ def test_a_fit_for_quantiles_that_runs_out_of_time_keeps_no_booster():
         quantile_levels=[0.2, 0.8], early_stopping_callback_kwargs={**stopping, "time_limit": 600}
     )
     assert list(in_time.fit(**arguments).model_dict) == [0.2, 0.8]
+
+    # a clock that a level moves on by `seconds_per_level`
+    late, train = [0.0], lgb.train
+
+    def clock() -> float:
+        return time.time() + late[0]
+
+    def fit_with(seconds_per_level: float, levels: list[float]) -> QuantileBooster:
+        def training(**kwargs):
+            late[0] += seconds_per_level
+            return train(**kwargs)
+
+        monkeypatch.setattr(lgb, "train", training)
+        monkeypatch.setattr(lgb_utils, "time", types.SimpleNamespace(time=clock))
+        fitted = QuantileBooster(
+            quantile_levels=levels, early_stopping_callback_kwargs={**stopping, "time_limit": 100}
+        )
+        try:
+            return fitted.fit(**arguments)
+        finally:
+            monkeypatch.setattr(lgb, "train", train)
+            monkeypatch.setattr(lgb_utils, "time", time)
+
+    # out of time when the last level is trained: every level is kept
+    assert list(fit_with(60, [0.2, 0.8]).model_dict) == [0.2, 0.8]
+    assert list(fit_with(200, [0.5]).model_dict) == [0.5]
+    # out of time with a level to go
+    for seconds, levels in [(60, [0.2, 0.5, 0.8]), (101, [0.2, 0.8])]:
+        with pytest.raises(TimeLimitExceeded):
+            fit_with(seconds, levels)
+
+
+def test_the_model_counts_with_what_the_end_of_the_training_holds_for_it():
+    """At its end `lgb.train` writes the trees up to the best iteration as text and reads them back, next to
+    the booster that trained them. Measured for fits that keep most of their rounds on little data: 975 MB with
+    9,823 trees of 200 leaves on 50,000 rows, and 176 MB with 10,000 trees of 31 leaves on 20,000 rows, where
+    100 bytes per leaf of 5,000 trees were 100 and 16 MB."""
+    assert (TREE, LEAF_SET, LEAF, lgb_model._MODEL_ROUNDS_COUNTED) == (3_000, 100, 500, 10_000)
+    assert (TREE_KEPT, LEAF_KEPT) == (1_500, 260)
+
+    def model(num_samples: int = 0, num_classes: int = 1, **hyperparameters: object) -> int:
+        common = {"num_features": 0, "data_mem_usage": 0, "num_samples": num_samples, "num_classes": num_classes}
+        rows = LGBModel._estimate_memory_usage_common(**common, hyperparameters={"num_boost_round": 0}) - 50e6
+        return LGBModel._estimate_memory_usage_common(**common, hyperparameters=hyperparameters) - 50e6 - rows
+
+    assert model() == BOOSTER == 10_000 * (3_000 + 31 * (100 + 500))
+    assert model(num_leaves=200) == 10_000 * (3_000 + 200 * 600)
+    assert model(num_classes=2) == BOOSTER and model(num_classes=5) == 5 * BOOSTER, "a tree per class"
+    # the rounds of the fit, and no more than the ones counted
+    assert model(num_boost_round=100) == 100 * (3_000 + 31 * 600)
+    assert model(num_boost_round=10_001) == model(num_boost_round=1_000_000) == BOOSTER
+    # a tree has no more leaves than the rows of the fit give it, and it has a leaf; the booster that trains
+    # keeps room for the leaves that are set. Measured with 255 leaves set on 500 rows, 20 leaves a tree:
+    # 323 MB for 10,000 trees
+    assert model(num_samples=200) == _model(200) == 10_000 * (3_000 + 31 * 100 + 10 * 500)
+    assert (
+        model(num_samples=200, min_data_in_leaf=50) == model(num_samples=200, min_child_samples=50) == _model(4 * 20)
+    )
+    assert model(num_samples=500, num_leaves=255) == 10_000 * (3_000 + 255 * 100 + 25 * 500)
+    assert model(num_samples=10) == 10_000 * (3_000 + 31 * 100 + 500)
+    assert model(num_leaves=1) == model(num_leaves=0) == model(num_leaves=-7) == 10_000 * (3_000 + 600)
+    assert model(num_samples=100_000) == BOOSTER
+    # a retrain keeps the first booster next to the second training, as a fit for quantiles keeps a level
+    assert model(dart_retrain=True) - model() == KEPT == model(dart_retrain=False, num_leaves=31) + KEPT - BOOSTER
+    assert model(num_samples=200, dart_retrain=1, num_boost_round=50) == _model(200, rounds=50) + _kept(10, rounds=50)
+    # never less than 100 bytes per leaf of up to 5,000 trees, where `num_boost_round` is not what sets the rounds
+    assert model(n_estimators=100) == 5_000 * 31 * 100 > _model(rounds=100)
+    # the names LightGBM reads in place of `num_boost_round`: the largest one that is a count
+    assert LGBModel._num_boost_round({}) == 10_000 == LGBModel._num_boost_round({"num_boost_round": "auto"})
+    assert LGBModel._num_boost_round({"num_boost_round": 300}) == 300
+    assert LGBModel._num_boost_round({"num_boost_round": 300, "n_estimators": 2_000, "num_trees": 700}) == 2_000
+    assert LGBModel._num_boost_round({"n_estimators": 50}) == 50 and LGBModel._num_boost_round({"n_iter": -4}) == 0
+    assert LGBModel._num_boost_round({"num_boost_round": float("inf"), "max_iter": 20.0}) == 20
+    assert model(n_estimators=8_000) == model(num_boost_round=8_000)
+    assert model(num_boost_round=100, num_iterations=400) == model(num_boost_round=400)
+    # an alias of `num_leaves` counts where it gives a tree more leaves than the default, and not next to the name
+    assert LGBModel._num_leaves({}) == 31 == LGBModel._num_leaves({"max_leaves": 4})
+    assert LGBModel._num_leaves({"max_leaves": 255, "num_leaf": 63, "max_leaf_nodes": "auto"}) == 255
+    assert LGBModel._num_leaves({"num_leaves": 7, "max_leaves": 255}) == 7
+    assert model(max_leaves=200) == model(num_leaves=200)
+
+
+def test_the_names_of_the_parameters_are_the_ones_lightgbm_reads():
+    aliases = pytest.importorskip("lightgbm").basic._ConfigAliases
+    assert aliases.get("num_iterations") == {
+        "num_boost_round",
+        "num_iterations",
+        "num_iteration",
+        "n_iter",
+        "num_tree",
+        "num_trees",
+        "num_round",
+        "num_rounds",
+        "nrounds",
+        "n_estimators",
+        "max_iter",
+    }
+    assert aliases.get("num_leaves") == {"num_leaves", "num_leaf", "max_leaves", "max_leaf", "max_leaf_nodes"}
+    assert aliases.get("min_data_in_leaf") == {
+        "min_data_in_leaf",
+        "min_data_per_leaf",
+        "min_data",
+        "min_child_samples",
+        "min_samples_leaf",
+    }
+    # each of them counts
+    for name in aliases.get("num_iterations"):
+        assert LGBModel._num_boost_round({name: 123}) == 123, name
+    for name in aliases.get("num_leaves"):
+        assert LGBModel._num_leaves({name: 123}) == 123, name
+    for name in aliases.get("min_data_in_leaf"):
+        assert LGBModel._min_data_in_leaf({name: 123}) == 123, name
+
+
+def test_an_objective_in_python_holds_more_per_row_and_tree(tmp_path, monkeypatch):
+    """The objective of a softclass problem is a function in Python, which gets the scores of the rows of the
+    fit as doubles and works on copies of them next to the soft labels. Measured on 1 million rows of 2
+    columns and 20 classes: 1.39 GB, where the estimate without the objective was 0.82 GB."""
+    assert PYTHON_OBJECTIVE == 48
+    fit, val = 100_000, 20_000
+    for classes in [3, 30]:
+        common = {"num_samples": fit, "num_samples_val": val, "num_classes": classes}
+        assert _rows_only(**common, soft_labels=True) - _rows_only(**common) == fit * classes * PYTHON_OBJECTIVE
+    # a softclass problem of two classes has two trees in an iteration, where a binary problem has one
+    common = {"num_samples": fit, "num_classes": 2, "metric_in_python": False}
+    assert _rows_only(**common, soft_labels=True) - _rows_only(**common) == (
+        fit * (2 * PYTHON_OBJECTIVE + ROW_PER_TREE_OF_LIGHTGBM) + BOOSTER
+    )
+    X = pd.DataFrame((np.arange(fit * 2).reshape(fit, 2) % 3 + 1).astype("uint8"), columns=["a", "b"])
+    for static in [
+        lambda **kwargs: LGBModel._estimate_memory_usage_static(X=X, **kwargs),
+        lambda **kwargs: LGBModel._estimate_memory_usage_static_lite(num_samples=fit, num_features=2, **kwargs),
+        lambda **kwargs: LGBModel._estimate_memory_usage_static_lite(
+            num_samples=fit, num_features=2, X_sample=X.iloc[:ROWS], **kwargs
+        ),
+    ]:
+        more = fit * 5 * PYTHON_OBJECTIVE
+        assert static(num_classes=5, problem_type="softclass") - static(num_classes=5) == more
+        assert static(num_classes=5, soft_labels=True) - static(num_classes=5, problem_type="multiclass") == more
+        function = {"objective": lambda preds, train_data: None}
+        assert static(num_classes=5, hyperparameters=function) - static(num_classes=5) == more
+    # the model passes it on, and a fit of two classes trains two trees in an iteration
+    rng = np.random.default_rng(0)
+    X = pd.DataFrame(rng.random((600, 3)), columns=list("abc"))
+    y = pd.DataFrame({0: X["a"], 1: 1 - X["a"]})
+    seen = []
+    static = LGBModel._estimate_memory_usage_static.__func__
+
+    def recording(cls, **kwargs):
+        seen.append(kwargs)
+        return static(cls, **kwargs)
+
+    monkeypatch.setattr(LGBModel, "_estimate_memory_usage_static", classmethod(recording))
+    model = LGBModel(
+        path=str(tmp_path),
+        name="s",
+        problem_type="softclass",
+        eval_metric="soft_log_loss",
+        hyperparameters={"num_boost_round": 5},
+    )
+    model.fit(X=X.iloc[:500], y=y.iloc[:500], X_val=X.iloc[500:], y_val=y.iloc[500:], num_classes=2)
+    (kwargs,) = seen
+    assert (kwargs["soft_labels"], kwargs["metric_in_python"], kwargs["num_classes"]) == (True, True, 2)
+    assert model.model.num_model_per_iteration() == 2
+    assert model._memory_usage_estimate == static(LGBModel, **kwargs)
+    assert model._memory_usage_estimate > static(LGBModel, **{**kwargs, "soft_labels": False})

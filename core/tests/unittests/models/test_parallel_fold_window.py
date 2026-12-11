@@ -90,6 +90,21 @@ def test_a_memory_plan_below_the_cpus_given_per_fold_holds(monkeypatch):
     assert strategy.resources["num_cpus"] == 1 and not strategy._pseudo_sequential
 
 
+def test_the_memory_of_a_fold_is_estimated_with_the_cpus_of_the_bag(monkeypatch):
+    """A fold is fit with no more CPUs than the bag has, whatever the CPUs of the machine are. A model whose
+    memory grows with its threads (LightGBM where it renews the leaves of a tree) reads them from the call."""
+    seen = []
+
+    def estimate(self, X, **kwargs):
+        seen.append((len(X), sorted(kwargs)))
+        return 1 if kwargs["num_cpus"] == 6 else 2**60
+
+    monkeypatch.setattr(_Model, "estimate_memory_usage", estimate)
+    strategy = _strategy(num_cpus=6, num_folds_parallel=2)
+    assert seen == [(4, ["num_cpus", "y"])]
+    assert strategy.mem_est_model == 1 and strategy.num_parallel_jobs == 2
+
+
 def test_gpu_folds_at_a_time_are_the_ones_asked_for():
     strategy = _strategy(num_cpus=6, num_gpus=1, num_folds_parallel=4)
     assert strategy.num_parallel_jobs == 4 and strategy.batches == 2

@@ -784,7 +784,10 @@ class ParallelFoldFittingStrategy(FoldFittingStrategy):
         self.predict_n_size_lst = None
         self.fit_num_cpus = None
         self.fit_num_gpus = None
-        self.mem_est_model = self._initialized_model_base.estimate_memory_usage(X=self.X, y=self.y)
+        # a fold is fit with no more CPUs than the bag has
+        self.mem_est_model = self._initialized_model_base.estimate_memory_usage(
+            X=self.X, y=self.y, num_cpus=self.num_cpus
+        )
         self.mem_est_data = self._estimate_data_memory_usage()
         self.mem_available = ResourceManager.get_available_virtual_mem()
         num_folds_parallel = self.folds_to_fit_in_parallel_with_mem(
