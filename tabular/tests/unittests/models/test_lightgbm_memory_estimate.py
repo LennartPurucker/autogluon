@@ -186,7 +186,8 @@ def test_many_rows_of_few_columns_are_estimated_by_their_rows(num_classes, trees
     assert LGBModel._estimate_memory_usage_static(X=X, num_classes=num_classes) - without == pytest.approx(
         max(training, construction) - crude, abs=2
     )
-    # the same without the frame, where the cells count as float32 and only the training side is known
+    # the same without the frame, where the cells count as float32, the frame is copied once more by the feature
+    # generator of the model, and only the training side is known
     lite_data = rows * 2 * 4
     lite_without = LGBModel._estimate_memory_usage_common(
         num_features=2, data_mem_usage=lite_data, num_classes=num_classes
@@ -194,7 +195,7 @@ def test_many_rows_of_few_columns_are_estimated_by_their_rows(num_classes, trees
     lite = LGBModel._estimate_memory_usage_static_lite(num_samples=rows, num_features=2, num_classes=num_classes)
     lite_crude = lite_data * 5 + lite_data / 4 * (num_classes or 1)
     assert lite - lite_without == pytest.approx(
-        2 * lite_data + rows * 2 + rows * (ROW + ROW_PER_TREE * trees) - lite_crude, abs=2
+        3 * lite_data + rows * 2 + rows * (ROW + ROW_PER_TREE * trees) - lite_crude, abs=2
     )
     assert (training > construction) == (trees > 1), "with more classes the rows hold the most while it trains"
 

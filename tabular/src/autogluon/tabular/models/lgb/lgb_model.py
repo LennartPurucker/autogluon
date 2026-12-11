@@ -269,9 +269,10 @@ class LGBModel(AbstractModel):
             hyperparameters=hyperparameters,
             num_classes=num_classes,
             num_samples=num_samples,
-            # two copies of the frame and its bins, as with the frame; what LightGBM holds while it builds its
-            # dataset follows from the dtypes and the values of the frame, which are not known here
-            training_mem_usage=2 * data_mem_usage + num_samples * num_features,
+            # The copies of the frame (the rows of the fit, the output of the feature generator of the model and
+            # its preprocessed copy) and the bins. What LightGBM holds while it builds its dataset follows from
+            # the dtypes and the values of the frame, which are not known here.
+            training_mem_usage=3 * data_mem_usage + num_samples * num_features,
         )
 
     @classmethod
