@@ -274,7 +274,7 @@ def run(
     # the CPUs and GPUs of the fit, so the plan is given to Tune as a limit. A limit of the caller holds next
     # to it (`RayHpoExecutor` gives the trials the memory holds): the lower one counts.
     given = tune_config_kwargs.pop("max_concurrent_trials", None)
-    if given and given < 1:  # Tune raises for it with a searcher and ignores it with the random one
+    if given and given < 1:  # as Tune does, which does not get the limit below with the random searcher
         raise ValueError(f"max_concurrent_trials must be greater or equal than 1, got {given}.")
     limits = [limit for limit in (ray_tune_adapter.num_parallel_jobs, given) if limit]
     searcher_limit_before = None

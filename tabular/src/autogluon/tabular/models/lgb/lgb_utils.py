@@ -172,8 +172,10 @@ class QuantileBooster:
         start_time_global = time.time()
 
         for q in self.quantile_levels:
-            train_params = copy.deepcopy(train_params_base)
-            train_params["params"]["alpha"] = q
+            # The boosters of all levels train on the same datasets, which LightGBM builds for the first of
+            # them. A deep copy of the arguments would copy the frames of the datasets, and every level
+            # would build its own from them.
+            train_params = {**train_params_base, "params": {**train_params_base["params"], "alpha": q}}
             if self.early_stopping_callback_kwargs is not None:
                 es_kwargs = copy.deepcopy(self.early_stopping_callback_kwargs)
                 if self.time_limit_global is not None:

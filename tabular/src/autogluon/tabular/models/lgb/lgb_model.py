@@ -413,10 +413,12 @@ class LGBModel(AbstractModel):
         """What the fit holds for its cells at its two peaks, from :func:`dataset_construction_bytes` of
         the data of the fit, the copies of the frames (`frames`) and the rows next to the fit as a share of
         its rows. LightGBM builds the dataset of the fit first and then the ones next to it, with the
-        binned data of the fit held."""
+        binned data of the fit held. A dataset next to the fit has the bins of the fit, so no sample of
+        its rows is taken."""
         binned = held["bins"] + held["raw"]
+        next_to_the_fit = max(held["pandas"], held["dense"] + held["pandas_held"], held["dense"] + binned)
         return {
-            "construction_mem_usage": frames + max(held["peak"], binned + val_share * held["peak"]),
+            "construction_mem_usage": frames + max(held["peak"], binned + val_share * next_to_the_fit),
             "training_mem_usage": frames + (1 + val_share) * binned,
         }
 

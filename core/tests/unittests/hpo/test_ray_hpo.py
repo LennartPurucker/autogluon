@@ -208,6 +208,22 @@ def test_the_trials_at_a_time_are_the_ones_planned(planned, given, tmp_path):
     assert max(sum(start <= at < end for start, end in spans) for at, _ in spans) == 1
 
 
+class _TunerThatReturns:
+    """Stands for `tune.Tuner` where a test needs a run that ends: `fit` records the limit the searcher has
+    while the trials would run."""
+
+    limits_in_fit: list = []
+
+    def __init__(self, *args, tune_config, **kwargs):
+        self.search_alg = tune_config.search_alg
+
+    def fit(self):
+        from types import SimpleNamespace
+
+        self.limits_in_fit.append(getattr(self.search_alg, "max_concurrent", None))
+        return SimpleNamespace(_experiment_analysis="analysis")
+
+
 class _TunerReached(Exception):
     pass
 
@@ -272,10 +288,11 @@ def test_the_limit_tune_gets_is_the_lowest_one(searcher, planned, given, limit, 
 @pytest.mark.parametrize("searcher", list(SEARCHER_PRESETS.keys()))
 @pytest.mark.parametrize("given", [-1, 0.5])
 def test_a_limit_of_the_caller_below_one_is_an_error(searcher, given, tmp_path, monkeypatch):
-    """As for Tune with a searcher. It is not read as a limit of one trial at a time."""
+    """As in Tune. It is not read as a limit of one trial at a time, and the run does not start."""
     from autogluon.core.hpo import ray_hpo
 
     monkeypatch.setattr(ray_hpo.ray, "is_initialized", lambda: True)
+    monkeypatch.setattr(ray_hpo.tune, "Tuner", _TunerThatReturns)  # without the check the run would return
     with pytest.raises(ValueError, match="max_concurrent_trials must be greater or equal than 1"):
         run(
             trainable=_dummy_trainable,
@@ -293,14 +310,31 @@ def test_a_limit_of_the_caller_below_one_is_an_error(searcher, given, tmp_path, 
 @pytest.mark.parametrize(("own", "planned", "in_the_run"), [(1, 3, 1), (5, 2, 2), (0, 2, 2), (5, None, 5)])
 def test_a_random_searcher_of_the_caller_keeps_its_own_limit(own, planned, in_the_run, tmp_path, monkeypatch):
     """A lower limit on the object holds in the run, a higher one is lowered for the run only: the object has
-    the limit it came with after it, also where the run raises."""
+    the limit it came with after it, where the run raises and where it returns."""
     from ray.tune.search import BasicVariantGenerator
+
+    from autogluon.core.hpo import ray_hpo
 
     searcher = BasicVariantGenerator(max_concurrent=own)
     seen = _given_to_tune(monkeypatch, tmp_path, searcher, planned, None)
     assert seen["search_alg"] is searcher and seen["config"] is None
     assert seen["searcher"] == in_the_run
     assert searcher.max_concurrent == own
+    monkeypatch.setattr(ray_hpo.tune, "Tuner", _TunerThatReturns)
+    monkeypatch.setattr(_TunerThatReturns, "limits_in_fit", [])
+    for _ in range(2):  # the object of the caller in two runs
+        analysis = run(
+            trainable=_dummy_trainable,
+            trainable_args=dict(),
+            search_space=DUMMY_SEARCH_SPACE,
+            hyperparameter_tune_kwargs=dict(searcher=searcher, scheduler="FIFO", num_trials=3),
+            metric="score",
+            mode="min",
+            save_dir=str(tmp_path / "run"),
+            ray_tune_adapter=PlannedAdapter(planned),
+        )
+        assert analysis == "analysis" and searcher.max_concurrent == own
+    assert _TunerThatReturns.limits_in_fit == [in_the_run, in_the_run]
 
 
 def _memory_for_four_jobs(monkeypatch):

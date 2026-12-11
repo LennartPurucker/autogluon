@@ -857,7 +857,10 @@ def test_the_frames_next_to_the_fit_count_with_their_share_of_its_cells():
             frames["X_test"] = X.iloc[:test_rows]
         next_to = val_rows + (test_rows or 0)
         share = next_to / 20_000
-        construction = (1 + share) * 2 * data + max(held["peak"], held["bins"] + share * held["peak"])
+        # a dataset next to the fit takes its bins from the one of the fit: its array and its bins, no sample
+        next_to_the_fit = held["dense"] + held["bins"]
+        assert held["peak"] == next_to_the_fit + held["sample"] and held["sample"] > 0
+        construction = (1 + share) * 2 * data + max(held["peak"], held["bins"] + share * next_to_the_fit)
         estimate = LGBModel._estimate_memory_usage_static(X=X, **frames)
         assert estimate - without == pytest.approx(construction + (20_000 + next_to) * ROW - crude, abs=2)
         assert LGBModel._rows_next_to_the_fit(frames) == next_to
@@ -1004,3 +1007,53 @@ def test_the_core_passes_nothing_for_a_model_that_names_nothing():
     from autogluon.core.models import AbstractModel
 
     assert AbstractModel._estimate_memory_usage_static_kwargs(object()) == {}
+
+
+def test_the_boosters_of_the_quantile_levels_train_on_one_dataset(monkeypatch):
+    """A fit for quantiles trains one booster per level. Each one got a deep copy of the datasets, with the
+    frames in them, and built its own: measured on 2 million rows of 5 uint8 columns with sample weights and
+    19 levels, 223 bytes per row were held where a regression fit holds 104, more with more levels. The boosters
+    train on the datasets they are given, which are built once, and predict what they predicted."""
+    import lightgbm as lgb
+
+    from autogluon.tabular.models.lgb.lgb_utils import QuantileBooster, construct_dataset
+
+    rng = np.random.default_rng(0)
+    X = pd.DataFrame(rng.random((500, 4)), columns=list("abcd"))
+    y = X["a"] * 2 + pd.Series(rng.random(500))
+    levels = [0.1, 0.5, 0.9]
+
+    def arguments() -> dict:
+        train = construct_dataset(X, y)
+        val = construct_dataset(X.iloc[:100], y.iloc[:100], reference=train)
+        return {
+            "params": {"objective": "quantile", "verbose": -1, "num_threads": 1, "seed": 0, "min_data_in_leaf": 5},
+            "train_set": train,
+            "num_boost_round": 20,
+            "valid_sets": [val],
+            "valid_names": ["valid_set"],
+        }
+
+    built = []
+    construct = lgb.Dataset.construct
+
+    def recording(self):
+        if self._handle is None:
+            built.append(self)
+        return construct(self)
+
+    monkeypatch.setattr(lgb.Dataset, "construct", recording)
+    given = arguments()
+    booster = QuantileBooster(quantile_levels=levels).fit(**given)
+    assert len(built) == 2 and {id(dataset) for dataset in built} == {
+        id(given["train_set"]),
+        id(given["valid_sets"][0]),
+    }
+    assert "alpha" not in given["params"], "the arguments of the caller are as they were"
+    predictions = booster.predict(X)
+    assert list(predictions.columns) == levels
+    for level in levels:  # a booster on datasets of its own, as before
+        own = arguments()
+        own["params"]["alpha"] = level
+        assert np.array_equal(predictions[level], lgb.train(**own).predict(X)), level
+    assert not np.array_equal(predictions[0.1], predictions[0.9])
