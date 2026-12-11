@@ -362,6 +362,7 @@ def test_the_rows_lightgbm_reads_for_the_bins_are_read_with_their_alias():
         ({"linear_tree": np.True_}, True),
         ({"linear_tree": 1}, True),
         ({"linear_tree": False}, False),
+        ({"linear_tree": np.False_}, False),
         ({"linear_tree": 0}, False),
         ({"linear_tree": None}, False),
         ({"linear_tree": False, "linear_trees": True}, False),  # the name before the alias
@@ -680,9 +681,10 @@ def test_a_sample_does_not_show_that_a_generator_leaves_a_column_a_category():
         assert held["sample"] == rows * 2 * (1 / 2) * PER_VALUE, "no value of the column is zero"
         assert held["dense"] == narrow["dense"] and held["bins"] == narrow["bins"]
     # where the generator does make a number of every such column, the frame holds the wider of the two
-    wide = sample.astype({"two": "float64"})
     before = pd.Series({"two": pd.CategoricalDtype(np.arange(3))})
-    assert dataset_construction_bytes(wide, rows=rows, dtypes_before=before)["frame"] == rows * (8 + 1)
+    for dtype in ["float64", np.longdouble]:  # a value in the array of LightGBM has 8 bytes at the most
+        wide = sample.astype({"two": dtype})
+        assert dataset_construction_bytes(wide, rows=rows, dtypes_before=before)["frame"] == rows * (8 + 1)
     # the estimate of 300 such columns is the one of 300 category columns with a missing value
     columns = [f"c{i}" for i in range(300)]
     as_int8 = pd.DataFrame(np.arange(ROWS * 300).reshape(ROWS, 300) % 2, columns=columns).astype("int8")
@@ -779,6 +781,12 @@ def test_without_a_sample_the_estimate_is_the_one_of_the_shape():
             shape_only
         )
     assert LGBModel._estimate_memory_usage_static_lite(num_samples=rows, num_features=30, X_sample=wide) > shape_only
+    # no rows: nothing to take a share of the rows next to the fit of
+    for sample in [None, wide]:
+        none = LGBModel._estimate_memory_usage_static_lite(num_samples=0, num_features=30, X_sample=sample)
+        assert LGBModel._estimate_memory_usage_static_lite(
+            num_samples=0, num_features=30, X_sample=sample, num_samples_val=1_000
+        ) - none == 1_000 * (ROW + ROW_PER_TREE_IN_PYTHON)
 
 
 def test_the_model_with_preprocessing_of_its_own_keeps_its_estimate():
@@ -892,6 +900,49 @@ def test_the_frames_next_to_the_fit_count_with_their_share_of_its_cells():
     )
 
 
+def test_the_datasets_next_to_the_fit_are_built_while_the_binned_data_of_the_fit_is_held():
+    """With more rows next to the fit than it has itself, their datasets are the peak of the construction: the
+    largest of the three steps of a dataset without a sample, for their share of the rows, on top of the
+    binned data of the fit."""
+    held = {"peak": 10, "bins": 4, "raw": 1, "pandas": 7, "dense": 3, "pandas_held": 2, "sample": 9, "levels": 0}
+    cells = LGBModel._cell_terms
+    assert cells(held, frames=100, val_share=0) == {"construction_mem_usage": 110, "training_mem_usage": 105}
+    # the array and the bins of the frames next to the fit: 3 + (4 + 1), three times
+    assert cells(held, frames=100, val_share=3) == {
+        "construction_mem_usage": 100 + (4 + 1) + 3 * 8,
+        "training_mem_usage": 100 + 4 * (4 + 1),
+    }
+    # a small share leaves the dataset of the fit as the peak
+    assert cells(held, frames=100, val_share=0.5)["construction_mem_usage"] == 110
+    # the codes in pandas, and the array with what pandas still holds
+    assert cells({**held, "pandas": 20}, frames=100, val_share=3)["construction_mem_usage"] == 100 + 5 + 3 * 20
+    assert cells({**held, "pandas_held": 9}, frames=100, val_share=3)["construction_mem_usage"] == 100 + 5 + 3 * 12
+    # on a frame: validation data of five times the rows of the fit (the sample of the fit is 18 bytes a value)
+    X = _wide(20_000, share_not_zero=1.0)
+    data, real = get_approximate_df_mem_usage(X).sum(), dataset_construction_bytes(X)
+    next_to_the_fit = real["bins"] + 5 * (real["dense"] + real["bins"])
+    assert next_to_the_fit > real["peak"]
+    without = LGBModel._estimate_memory_usage_common(num_features=40, data_mem_usage=data)
+    estimate = LGBModel._estimate_memory_usage_static(X=X, X_val=pd.concat([X] * 5), metric_in_python=False)
+    crude = data * (5 + 1 / 4)
+    assert estimate - without == pytest.approx(6 * 2 * data + next_to_the_fit + 120_000 * ROW - crude, abs=2)
+
+
+@pytest.mark.parametrize("generator", [{}, GENERATOR], ids=["frame", "sample"])
+def test_a_keyword_of_the_caller_comes_before_what_the_model_knows(tmp_path, generator):
+    rows = 100_000
+    X = pd.DataFrame((np.arange(rows * 2).reshape(rows, 2) % 3 + 1).astype("uint8"), columns=["a", "b"])
+    y = pd.Series(np.arange(rows) % 30)
+    model = _multiclass(X, tmp_path, "log_loss", generator)
+    assert model._estimate_memory_usage_static_kwargs()["metric_in_python"] is False
+    estimate = model.estimate_memory_usage(X=X, y=y)
+    assert model.estimate_memory_usage(X=X, y=y, metric_in_python=False) == estimate
+    in_python = model.estimate_memory_usage(X=X, y=y, metric_in_python=True)
+    assert in_python - estimate == rows * 30 * (ROW_PER_TREE - ROW_PER_TREE_OF_LIGHTGBM)
+    with_levels = model.estimate_memory_usage(X=X, y=y, num_quantile_levels=2)
+    assert with_levels - estimate == rows * (32 + 4 * 2)
+
+
 @pytest.mark.parametrize("generator", [{}, GENERATOR], ids=["frame", "sample"])
 def test_a_fit_passes_its_validation_data_to_the_estimate(tmp_path, monkeypatch, generator):
     rows = 5_000
@@ -1003,6 +1054,20 @@ def test_a_model_without_a_metric_of_lightgbm_for_its_problem_counts_the_metric_
         model = LGBModel(path=str(tmp_path), name="m", problem_type=problem_type, eval_metric=eval_metric)
         model.initialize(X=X, y=y)
         assert model._metric_in_python() is in_python, (problem_type, eval_metric)
+    # the metric a fit stops on is the one it computes at every iteration, not the one the model is scored with
+    for eval_metric, stopping_metric, in_python in [("f1", "log_loss", False), ("roc_auc", "f1", True)]:
+        model = LGBModel(
+            path=str(tmp_path),
+            name="m",
+            problem_type="binary",
+            eval_metric=eval_metric,
+            hyperparameters={"ag.stopping_metric": stopping_metric},
+        )
+        model.initialize(X=X, y=y)
+        assert (model.eval_metric.name, model.stopping_metric.name) == (eval_metric, stopping_metric)
+        assert model._metric_in_python() is in_python, (eval_metric, stopping_metric)
+    model.stopping_metric = None  # a model that does not know its metric counts the case that holds more
+    assert model._metric_in_python() is True
 
 
 @pytest.mark.parametrize("generator", [{}, GENERATOR], ids=["frame", "sample"])

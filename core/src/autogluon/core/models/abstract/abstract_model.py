@@ -3067,6 +3067,7 @@ class AbstractModel(ModelBase, Tunable):
                     feature_generator=feature_generator,
                 )
                 hyperparameters = self._get_model_params()
+                static_kwargs = self._estimate_memory_usage_static_kwargs()
                 memory_usage_estimate = self.estimate_memory_usage_static_lite(
                     num_samples=len(X),
                     num_features=len(new_feature_metadata.get_features()),
@@ -3079,7 +3080,7 @@ class AbstractModel(ModelBase, Tunable):
                     dtypes_before=X.dtypes,
                     # the rows of the frames a fit holds next to its data, which the generator transforms too
                     num_samples_val=sum(len(kwargs[k]) for k in ("X_val", "X_test") if kwargs.get(k) is not None),
-                    **self._estimate_memory_usage_static_kwargs(),
+                    **{name: kwargs.get(name, value) for name, value in static_kwargs.items()},
                 )
                 self._memory_usage_estimate = memory_usage_estimate
                 return memory_usage_estimate
@@ -3506,7 +3507,8 @@ class AbstractModel(ModelBase, Tunable):
 
     def _estimate_memory_usage_static_kwargs(self) -> dict:
         """What an initialized model knows beyond its hyperparameters that its static estimates read, as
-        keyword arguments for them. A static estimate that is called without them assumes the worse case."""
+        keyword arguments for them. A static estimate that is called without them assumes the worse case.
+        A keyword of the same name that the caller of `estimate_memory_usage` passes comes first."""
         return {}
 
     @classmethod

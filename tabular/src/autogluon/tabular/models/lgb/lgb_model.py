@@ -81,7 +81,9 @@ _RAW_BYTES_PER_VALUE = 4
 # its own copy of the rows and what the generator works on. Measured for the generators TabArena gives a
 # model, as AutoGluon wraps them, on float64 columns: 3.0 frames above the frame it is given, and 4.6 where
 # many columns are the same on a thousand rows, which `DropDuplicatesFeatureGenerator` copies to compare
-# them. By its code that is 5 at the most: all columns copied, and all but one copied again as the output.
+# them. Columns of one or two bytes per cell reach 5.3, and there the dataset LightGBM builds holds more
+# than six such frames. A generator with working memory of its own (a target encoder, n-grams) is not
+# bounded by this.
 _GENERATOR_FRAMES = 6
 
 
