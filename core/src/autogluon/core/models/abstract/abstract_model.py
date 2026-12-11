@@ -3042,6 +3042,25 @@ class AbstractModel(ModelBase, Tunable):
         )
         return X_sample, feature_generator.feature_metadata
 
+    @staticmethod
+    def _samples_next_to_the_fit(
+        frames: list[pd.DataFrame], feature_generator: AbstractFeatureGenerator, sample_size: int = 1000
+    ) -> list[tuple[pd.DataFrame, int]] | None:
+        """What `feature_generator`, fitted on a sample of the data of a fit, makes of up to `sample_size`
+        rows of each frame next to the fit, with the rows of the frame. None where it cannot transform
+        one of them: a generator that was fitted on a sample of the rows says nothing about the fit then."""
+        samples = []
+        for frame in frames:
+            sample = frame
+            if len(frame) > sample_size:
+                sample = frame.iloc[np.sort(np.random.default_rng(0).choice(len(frame), sample_size, replace=False))]
+            try:
+                samples.append((feature_generator.transform(sample), len(frame)))
+            except Exception as error:
+                logger.log(15, f"No sample of a frame next to the fit for the memory estimate: {error!r}")
+                return None
+        return samples
+
     def estimate_memory_usage(self, X: pd.DataFrame, **kwargs) -> int:
         """
         Estimates the peak memory usage of the model while training.
@@ -3068,6 +3087,7 @@ class AbstractModel(ModelBase, Tunable):
                 )
                 hyperparameters = self._get_model_params()
                 static_kwargs = self._estimate_memory_usage_static_kwargs()
+                next_to_the_fit = [kwargs[k] for k in ("X_val", "X_test") if kwargs.get(k) is not None]
                 memory_usage_estimate = self.estimate_memory_usage_static_lite(
                     num_samples=len(X),
                     num_features=len(new_feature_metadata.get_features()),
@@ -3078,8 +3098,10 @@ class AbstractModel(ModelBase, Tunable):
                     # reads the dtypes and the values the model will see
                     X_sample=X_sample,
                     dtypes_before=X.dtypes,
-                    # the rows of the frames a fit holds next to its data, which the generator transforms too
-                    num_samples_val=sum(len(kwargs[k]) for k in ("X_val", "X_test") if kwargs.get(k) is not None),
+                    # the rows of the frames a fit holds next to its data, which the generator transforms too,
+                    # and what it makes of a sample of each of them
+                    num_samples_val=sum(len(frame) for frame in next_to_the_fit),
+                    X_sample_next=self._samples_next_to_the_fit(next_to_the_fit, feature_generator),
                     **{name: kwargs.get(name, value) for name, value in static_kwargs.items()},
                 )
                 self._memory_usage_estimate = memory_usage_estimate

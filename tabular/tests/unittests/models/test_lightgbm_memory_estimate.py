@@ -10,7 +10,7 @@ import pytest
 
 from autogluon.common.utils.pandas_utils import get_approximate_df_mem_usage
 from autogluon.tabular.models.lgb import lgb_model
-from autogluon.tabular.models.lgb.lgb_model import LGBModel, dataset_construction_bytes
+from autogluon.tabular.models.lgb.lgb_model import LGBModel, columns_stored_sparse, dataset_construction_bytes
 
 ROWS = 200
 PER_VALUE = lgb_model._BIN_SAMPLE_BYTES_PER_VALUE
@@ -19,6 +19,7 @@ ROW_PER_TREE_OF_LIGHTGBM = lgb_model._ROW_BYTES_PER_TREE
 ROW_PER_TREE_IN_PYTHON = lgb_model._ROW_BYTES_PER_TREE_PYTHON_METRIC_ROW
 GENERATOR_FRAMES = lgb_model._GENERATOR_FRAMES
 LEVEL = lgb_model._CATEGORY_LEVEL_BYTES
+SPARSE_VALUE = lgb_model._SPARSE_BIN_BYTES_PER_VALUE
 
 
 def dense_bytes(X: pd.DataFrame) -> int:
@@ -47,6 +48,15 @@ def _frame(**columns: object) -> pd.DataFrame:
 def _narrow(dtype: str, n: int = 30) -> dict:
     rng = np.random.default_rng(0)
     return {f"g{i}": rng.integers(0, 3, size=ROWS).astype(dtype) for i in range(n)}
+
+
+def _bins(X: pd.DataFrame, bytes_per_bin: int = 1) -> int:
+    """A bin per cell, or 20 bytes per cell with another value in a column that one value fills."""
+    per_row = 0.0
+    for name in X:
+        share = X[name].value_counts(normalize=True, dropna=False).iloc[0]
+        per_row += max(bytes_per_bin, SPARSE_VALUE * (1 - share) if share >= 0.65 else 0)
+    return round(len(X) * per_row)
 
 
 def _first_row_missing(frame: pd.DataFrame) -> pd.DataFrame:
@@ -100,7 +110,9 @@ def test_the_dense_array_and_the_bins_follow_the_dtype_of_the_array(name):
     X, itemsize = FRAMES[name]
     held = dataset_construction_bytes(X)
     assert held["dense"] == X.shape[0] * X.shape[1] * itemsize
-    assert held["bins"] == X.shape[0] * X.shape[1]
+    # a bin per cell; the bool columns are True in two of three rows, which counts as stored sparse
+    assert held["bins"] == _bins(X)
+    assert (held["bins"] == X.shape[0] * X.shape[1]) is ("bool" not in name)
 
 
 @pytest.mark.parametrize(("max_bin", "bytes_per_bin"), [(63, 1), (255, 1), (256, 2), (65_535, 2), (65_536, 4)])
@@ -393,6 +405,167 @@ def test_linear_trees_keep_the_values_next_to_the_bins(hyperparameters, linear_t
         LGBModel._estimate_memory_usage_static_lite(**shape)
     )
     assert added == (100_000 * 30 * 4 if linear_tree else 0)
+
+
+def _mostly(value: object, other: object, rows_of_other: int, dtype: str = "uint8") -> np.ndarray:
+    values = np.full(ROWS, value, dtype=dtype)
+    values[:rows_of_other] = other
+    return values
+
+
+def test_a_column_that_one_value_fills_is_stored_sparse(monkeypatch):
+    """LightGBM stores a feature sparse where 70% of the values it samples fall into one bin: the rows with
+    another value, and not a bin per row. Measured on 2 million rows of 100 uint8 columns in a fold of a bag:
+    1.2 GB held where 32% of the cells are not zero (a bin per row), and 1.9 GB with 28%, 1.7 GB with 20% and
+    1.4 GB with 10%, where the estimate with a bin per row is 1.8 GB."""
+    assert (lgb_model._SPARSE_BIN_MODE_SHARE, SPARSE_VALUE) == (0.65, 20)
+    level = pd.Categorical(["a"] * 160 + ["b", "c"] * 20)
+    columns = {
+        "dense": (np.arange(ROWS) % 7).astype("uint8"),  # no value fills it
+        "few": _mostly(0, 1, 10),  # 20 bytes for 5% of the cells are the bin per row
+        "fifth": _mostly(0, 1, 40),
+        "edge": _mostly(0, 1, 70),  # 65% of the rows have one value
+        "below": _mostly(0, 1, 71),
+        "seven": _mostly(7, 0, 40),  # the value that fills the column is not zero
+        "missing": _mostly(np.nan, 1.5, 40, dtype="float64"),
+        "level": level,
+        "no level": pd.Categorical([None] * 160 + ["b", "c"] * 20),
+    }
+    X = pd.DataFrame(columns)
+    per_row = {"dense": 1, "few": 1, "fifth": 4, "edge": 7, "below": 1, "seven": 4, "missing": 4, "level": 4}
+    per_row["no level"] = 4
+    for name, expected in per_row.items():
+        assert dataset_construction_bytes(X[[name]])["bins"] == pytest.approx(ROWS * expected, abs=1), name
+    assert dataset_construction_bytes(X)["bins"] == pytest.approx(ROWS * sum(per_row.values()), abs=1)
+    assert dataset_construction_bytes(X)["bins"] == _bins(X)
+    # two bytes per bin are more than 20 bytes for 5% of the cells, and less than for 20%
+    assert dataset_construction_bytes(X[["few", "fifth"]], max_bin=300)["bins"] == ROWS * (2 + 4)
+    stored = columns_stored_sparse(X)
+    assert list(stored) == ["few", "fifth", "edge", "seven", "missing", "level", "no level"]
+    assert [stored[name] for name in ["few", "fifth", "edge", "seven", "level"]] == [0, 0, 0, 7, 0]
+    assert np.isnan(stored["missing"]) and np.isnan(stored["no level"])
+    assert columns_stored_sparse(X.iloc[:0]) == {} == columns_stored_sparse(X[[]])
+    assert columns_stored_sparse(X.assign(text="a", when=pd.Timestamp("2024-01-01"))).keys() == stored.keys()
+    # more rows than are read: the share of a thousand of them
+    wide = _wide(50_000, share_not_zero=0.2)
+    assert dataset_construction_bytes(wide)["bins"] == pytest.approx(50_000 * 40 * SPARSE_VALUE * 0.2, rel=0.05)
+    assert dataset_construction_bytes(_wide(50_000, share_not_zero=0.5))["bins"] == 50_000 * 40
+    # the estimate holds what the columns hold
+    held = dataset_construction_bytes(wide)
+    estimate = LGBModel._estimate_memory_usage_static(X=wide)
+    monkeypatch.setattr(lgb_model, "_SPARSE_BIN_BYTES_PER_VALUE", 0)
+    assert dataset_construction_bytes(wide)["bins"] == 50_000 * 40
+    assert estimate - LGBModel._estimate_memory_usage_static(X=wide) == held["bins"] - 50_000 * 40
+
+
+def test_a_frame_next_to_the_fit_is_read_by_its_own_values():
+    """LightGBM builds the dataset of a validation frame with the bins of the data of the fit: a column that
+    is stored sparse there is stored sparse here, with every cell that has another value. Measured with as
+    many validation rows as rows of the fit: 2 million rows of 100 uint8 columns, 5% of the cells of the fit
+    not zero and all of the validation frame, 5.0 GB held where the validation cells counted like those of
+    the fit give 2.5 GB; a million rows of 100 category columns, a missing value in the validation frame only,
+    2.8 GB held against 1.9 GB."""
+    rows = 20_000
+    fit, full = _wide(rows, share_not_zero=0.05), _wide(rows, share_not_zero=1.0)
+    stored_sparse = columns_stored_sparse(fit)
+    assert list(stored_sparse) == list(fit.columns) and set(stored_sparse.values()) == {0.0}
+    held = dataset_construction_bytes(fit)
+    like_the_fit = dataset_construction_bytes(fit, stored_sparse=stored_sparse)
+    assert like_the_fit["bins"] == held["bins"] and like_the_fit["dense"] == held["dense"]
+    assert like_the_fit["sample"] == 0 < held["sample"], "the bins are those of the fit"
+    assert like_the_fit["peak"] == like_the_fit["dense"] + like_the_fit["bins"]
+    not_zero = dataset_construction_bytes(full, stored_sparse=stored_sparse)
+    assert not_zero["bins"] == rows * 40 * SPARSE_VALUE and not_zero["sample"] == 0
+    assert dataset_construction_bytes(full, stored_sparse={})["bins"] == rows * 40, "a bin per row in the fit"
+    renamed = full.rename(columns={"g0": "other"})
+    assert dataset_construction_bytes(renamed, stored_sparse=stored_sparse)["bins"] == rows * (39 * SPARSE_VALUE + 1)
+    zero = pd.DataFrame(np.zeros((rows, 40), dtype="uint8"), columns=fit.columns)
+    assert dataset_construction_bytes(zero, stored_sparse=stored_sparse)["bins"] == rows * 40
+    assert dataset_construction_bytes(zero.iloc[:0], stored_sparse=stored_sparse)["bins"] == 0
+    # a value that is missing in most rows of the fit
+    assert dataset_construction_bytes(full, stored_sparse=dict.fromkeys(fit.columns, np.nan))["bins"] == (
+        rows * 40 * SPARSE_VALUE
+    )
+    missing = pd.DataFrame({"g0": np.full(rows, np.nan)})
+    assert dataset_construction_bytes(missing, stored_sparse={"g0": np.nan})["bins"] == rows
+    assert dataset_construction_bytes(missing, stored_sparse={"g0": 0.0})["bins"] == rows * SPARSE_VALUE
+    # the estimate: the dataset of the frame next to the fit on top of the binned data of the fit
+    cells = LGBModel._cell_terms(held, frames=0, val_share=1, held_next=[not_zero])
+    assert cells == {
+        "construction_mem_usage": held["bins"] + not_zero["peak"],
+        "training_mem_usage": held["bins"] + not_zero["bins"],
+    }
+    # a second dataset of as many rows on top of the bins is more than the dataset of the fit with its sample
+    assert held["bins"] + not_zero["peak"] > held["bins"] + like_the_fit["peak"] > held["peak"]
+    two = LGBModel._cell_terms(held, frames=0, val_share=2, held_next=[not_zero, like_the_fit])
+    assert two["training_mem_usage"] == held["bins"] + not_zero["bins"] + like_the_fit["bins"]
+    assert two["construction_mem_usage"] == held["bins"] + not_zero["peak"] + like_the_fit["peak"]
+
+    def static(**frames: object) -> int:
+        return LGBModel._estimate_memory_usage_static(X=fit, metric_in_python=False, **frames)
+
+    assert static(X_val=full) - static(X_val=fit) == not_zero["peak"] - like_the_fit["peak"]
+    assert static(X_val=fit, X_test=full) - static(X_val=fit, X_test=fit) == not_zero["peak"] - like_the_fit["peak"]
+    # a frame that is not a frame has its rows counted, as rows like those of the fit
+    assert static(X_val=full.to_numpy()) == static(X_val=list(range(rows))) == static(X_val=fit)
+    assert static(X_val=fit, X_test=full.to_numpy()) == static(X_val=fit, X_test=fit)
+    assert static(X_val=full.iloc[:0]) == static()
+    # a missing value in a category column of the frame next to the fit only
+    levels = pd.Categorical(np.arange(rows) % 50)
+    with_missing = pd.Categorical(np.where(np.arange(rows) % 20 == 0, np.nan, np.arange(rows) % 50))
+    fit = pd.DataFrame({f"c{i}": levels for i in range(100)})
+    val = pd.DataFrame({f"c{i}": with_missing for i in range(100)})
+    held = dataset_construction_bytes(fit)
+    held_val = dataset_construction_bytes(val, stored_sparse=columns_stored_sparse(fit))
+    cells = rows * 100
+    assert (held["pandas"], held["dense"]) == (cells * 4, cells * 4)
+    assert (held_val["pandas"], held_val["pandas_held"], held_val["dense"]) == (cells * 25, cells * 8, cells * 8)
+    like_the_fit = dataset_construction_bytes(fit, stored_sparse=columns_stored_sparse(fit))
+    more = LGBModel._estimate_memory_usage_static(X=fit, X_val=val) - (
+        LGBModel._estimate_memory_usage_static(X=fit, X_val=fit)
+    )
+    assert (held_val["peak"], like_the_fit["peak"]) == (cells * 25, cells * 5) and more > 0
+
+
+def test_a_sample_of_the_frames_next_to_the_fit_is_read_on_the_path_with_a_sample(tmp_path):
+    rows = 20_000
+    fit, full = _wide(rows, share_not_zero=0.05), _wide(rows, share_not_zero=1.0)
+    lite = {"num_samples": rows, "num_features": 40, "X_sample": fit.iloc[:ROWS], "num_samples_val": rows}
+
+    def estimate(**kwargs: object) -> int:
+        return LGBModel._estimate_memory_usage_static_lite(**{**lite, **kwargs}, metric_in_python=False)
+
+    rows_only = estimate()
+    assert estimate(X_sample_next=[(fit.iloc[:ROWS], rows)]) == rows_only, "a frame like the data of the fit"
+    held = dataset_construction_bytes(fit.iloc[:ROWS], rows=rows)
+    stored_sparse = columns_stored_sparse(fit.iloc[:ROWS])
+    like_the_fit = dataset_construction_bytes(fit.iloc[:ROWS], rows=rows, stored_sparse=stored_sparse)
+    not_zero = dataset_construction_bytes(full.iloc[:ROWS], rows=rows, stored_sparse=stored_sparse)
+    assert not_zero["bins"] == rows * 40 * SPARSE_VALUE and not_zero["dense"] == rows * 40 * 8
+    more = max(held["peak"], held["bins"] + not_zero["peak"]) - max(held["peak"], held["bins"] + like_the_fit["peak"])
+    assert 0 < estimate(X_sample_next=[(full.iloc[:ROWS], rows)]) - rows_only <= more
+    halves = [(full.iloc[:ROWS], rows // 2), (fit.iloc[:ROWS], rows // 2)]
+    assert rows_only < estimate(X_sample_next=halves) < estimate(X_sample_next=[(full.iloc[:ROWS], rows)])
+    # without a sample of every frame the rows count like those of the fit
+    for samples in [None, [], [(full.iloc[:ROWS], rows // 2)], [(full.iloc[:ROWS], 0)]]:
+        assert estimate(X_sample_next=samples) == rows_only
+    assert estimate(X_sample=None, X_sample_next=[(full.iloc[:ROWS], rows)]) == estimate(X_sample=None)
+
+    # the core takes the sample: a thousand rows of each frame through the generator that was fitted on the sample
+    class Doubling:
+        def transform(self, X):
+            return X * 2
+
+    class Failing:
+        def transform(self, X):
+            raise ValueError("a level the sample did not have")
+
+    samples = LGBModel._samples_next_to_the_fit([full, full.iloc[:300]], Doubling())
+    assert [(sample.shape, rows_of) for sample, rows_of in samples] == [((1_000, 40), rows), ((300, 40), 300)]
+    assert samples[0][0].index.is_monotonic_increasing and samples[0][0].index.max() > 1_000
+    assert (samples[1][0] == full.iloc[:300] * 2).all().all()
+    assert LGBModel._samples_next_to_the_fit([], Doubling()) == []
+    assert LGBModel._samples_next_to_the_fit([full], Failing()) is None
 
 
 def test_a_missing_value_is_not_zero_and_the_first_level_of_a_category_is():
@@ -799,6 +972,7 @@ def test_the_model_with_preprocessing_of_its_own_keeps_its_estimate():
         num_features=30,
         num_classes=30,
         X_sample=_ones(),
+        X_sample_next=[(_ones(), 0)],
         dtypes_before=_ones().dtypes,
         metric_in_python=False,
     ) == (2 * shape_only)
@@ -962,6 +1136,8 @@ def test_a_fit_passes_its_validation_data_to_the_estimate(tmp_path, monkeypatch,
     with_val = model.estimate_memory_usage(X=X, y=y, X_val=X.iloc[:3_000], y_val=y.iloc[:3_000])
     if generator:
         assert seen["num_samples_val"] == 3_000
+        ((sample, rows_of_frame),) = seen["X_sample_next"]
+        assert (sample.shape, rows_of_frame, list(sample.columns)) == ((1_000, 2), 3_000, ["a", "b"])
     else:
         assert len(seen["X_val"]) == 3_000
     # a row of the fit holds less per tree where the validation rows are known, and a validation row more
@@ -1083,6 +1259,12 @@ def test_a_fit_for_quantiles_holds_more_per_row_with_more_levels(tmp_path, monke
             _rows_only(num_samples=fit, num_samples_val=val)
         ) == (more)
     assert _rows_only(num_samples=fit, num_quantile_levels=0) == _rows_only(num_samples=fit)
+    # more than 32 levels held little more: 205 bytes per row with 39 and 223 to 242 with 99
+    assert lgb_model._QUANTILE_LEVELS_COUNTED == 32
+    assert _rows_only(num_samples=fit, num_quantile_levels=99) == _rows_only(num_samples=fit, num_quantile_levels=32)
+    assert _rows_only(num_samples=fit, num_quantile_levels=32) - _rows_only(
+        num_samples=fit, num_quantile_levels=31
+    ) == (fit * 4)
     X = pd.DataFrame((np.arange(fit * 2).reshape(fit, 2) % 3 + 1).astype("uint8"), columns=["a", "b"])
     y = pd.Series(np.linspace(0, 1, fit))
     regression = LGBModel(path=str(tmp_path / "r"), name="r", problem_type="regression", hyperparameters=generator)
