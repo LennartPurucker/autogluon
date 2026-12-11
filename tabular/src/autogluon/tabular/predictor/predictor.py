@@ -2498,12 +2498,6 @@ class TabularPredictor:
                 memory_safe_fits = True
 
         if memory_safe_fits:
-            # The CPUs of the fit. Ray is started with them, as the fold fitting strategy starts it: a Ray that
-            # counts every CPU of the machine runs more folds at a time than a bag planned for, in CPUs and in
-            # memory, when the fit was given fewer.
-            num_cpus = total_resources.get("num_cpus", "auto")
-            if num_cpus == "auto":
-                num_cpus = ResourceManager.get_cpu_count()
             try:
                 _ds_ray = try_import_ray()
                 if not _ds_ray.is_initialized():
@@ -2512,7 +2506,7 @@ class TabularPredictor:
                             "\tRunning DyStack sub-fit in a ray process to avoid memory leakage. "
                             "Enabling ray logging (enable_ray_logging=True). Specify `ds_args={'enable_ray_logging': False}` if you experience logging issues."
                         )
-                        _ds_ray.init(num_cpus=num_cpus)
+                        _ds_ray.init()
                     else:
                         logger.info(
                             "\tRunning DyStack sub-fit in a ray process to avoid memory leakage. "
@@ -2522,7 +2516,6 @@ class TabularPredictor:
                         _ds_ray.init(
                             logging_level=logging.ERROR,
                             log_to_driver=False,
-                            num_cpus=num_cpus,
                         )
             except Exception as e:
                 warnings.warn(
@@ -2548,6 +2541,11 @@ class TabularPredictor:
             if _ds_ray is not None:
                 # Handle resources
                 # FIXME: what about distributed?
+
+                num_cpus = total_resources.get("num_cpus", "auto")
+
+                if num_cpus == "auto":
+                    num_cpus = ResourceManager.get_cpu_count()
 
                 # num_gpus is treated oddly in ray, commented out until we find a better solution
                 # num_gpus = total_resources.get("num_gpus", "auto")
