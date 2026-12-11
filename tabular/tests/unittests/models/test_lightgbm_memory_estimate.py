@@ -14,7 +14,8 @@ from autogluon.tabular.models.lgb.lgb_model import LGBModel, dataset_constructio
 
 ROWS = 200
 PER_VALUE = lgb_model._BIN_SAMPLE_BYTES_PER_VALUE
-ROW, ROW_PER_TREE = lgb_model._ROW_BYTES, lgb_model._ROW_BYTES_PER_TREE
+ROW, ROW_PER_TREE = lgb_model._ROW_BYTES, lgb_model._ROW_BYTES_PER_TREE_PYTHON_METRIC
+ROW_PER_TREE_OF_LIGHTGBM = lgb_model._ROW_BYTES_PER_TREE
 LEVEL = lgb_model._CATEGORY_LEVEL_BYTES
 
 
@@ -185,9 +186,10 @@ def test_the_estimate_without_a_frame_is_unchanged_where_the_cells_hold_more_tha
 
 @pytest.mark.parametrize(("num_classes", "trees"), [(None, 1), (2, 1), (3, 3), (30, 30)])
 def test_many_rows_of_few_columns_are_estimated_by_their_rows(num_classes, trees):
-    """A fit holds 96 bytes per row and 44 more per row and tree of an iteration, whatever the columns.
+    """A fit holds 96 bytes per row and up to 44 more per row and tree of an iteration, whatever the columns
+    (44 is the case of a metric that is computed in Python, which a call without the metric counts with).
     Measured on 5 million rows of 2 uint8 columns and 30 classes: 2.7 GB, where the cells are 10 MB."""
-    assert (ROW, ROW_PER_TREE) == (96, 44)
+    assert (ROW, ROW_PER_TREE, ROW_PER_TREE_OF_LIGHTGBM) == (96, 44, 24)
     rows = 100_000
     X = pd.DataFrame(np.ones((rows, 2), dtype="uint8"), columns=["a", "b"])
     data = get_approximate_df_mem_usage(X).sum()
@@ -619,7 +621,103 @@ def test_the_model_with_preprocessing_of_its_own_keeps_its_estimate():
     """`PrepLGBModel` doubles its estimate, a factor that was set for the estimate from the shape."""
     from autogluon.tabular.models.tabprep.prep_lgb_model import PrepLGBModel
 
-    shape_only = LGBModel._estimate_memory_usage_static_lite(num_samples=ROWS, num_features=30)
+    shape_only = LGBModel._estimate_memory_usage_static_lite(num_samples=ROWS, num_features=30, num_classes=30)
     assert PrepLGBModel._estimate_memory_usage_static_lite(
-        num_samples=ROWS, num_features=30, X_sample=_ones(), dtypes_before=_ones().dtypes
+        num_samples=ROWS,
+        num_features=30,
+        num_classes=30,
+        X_sample=_ones(),
+        dtypes_before=_ones().dtypes,
+        metric_in_python=False,
     ) == (2 * shape_only)
+
+
+def _multiclass(X: pd.DataFrame, tmp_path, eval_metric: str, hyperparameters: dict | None = None) -> LGBModel:
+    y = pd.Series(np.arange(len(X)) % 30)
+    model = LGBModel(
+        path=str(tmp_path),
+        name="m",
+        problem_type="multiclass",
+        eval_metric=eval_metric,
+        hyperparameters=hyperparameters,
+    )
+    model.initialize(X=X, y=y)
+    return model
+
+
+def test_a_metric_of_lightgbm_holds_less_per_row_and_tree_than_one_computed_in_python():
+    """Measured on 5 million rows of 2 uint8 columns and 30 classes with log_loss, which LightGBM computes:
+    2.7 GB. A metric in Python holds copies of the predictions, 44 bytes per row and tree against 24."""
+    rows = 100_000
+    X = pd.DataFrame(np.ones((rows, 2), dtype="uint8"), columns=["a", "b"])
+    saved = rows * 30 * (ROW_PER_TREE - ROW_PER_TREE_OF_LIGHTGBM)
+    in_python = LGBModel._estimate_memory_usage_static(X=X, num_classes=30)
+    assert LGBModel._estimate_memory_usage_static(X=X, num_classes=30, metric_in_python=True) == in_python
+    assert in_python - LGBModel._estimate_memory_usage_static(X=X, num_classes=30, metric_in_python=False) == saved
+    lite = {"num_samples": rows, "num_features": 2, "num_classes": 30}
+    for sample in [None, X.iloc[:ROWS]]:
+        lite_in_python = LGBModel._estimate_memory_usage_static_lite(**lite, X_sample=sample)
+        assert lite_in_python - LGBModel._estimate_memory_usage_static_lite(
+            **lite, X_sample=sample, metric_in_python=False
+        ) == (saved)
+    # one tree per iteration: the difference is the one of the rows, where the training is the peak
+    common = {"num_features": 2, "data_mem_usage": 0, "num_samples": rows, "training_mem_usage": 1}
+    assert LGBModel._estimate_memory_usage_common(**common) - LGBModel._estimate_memory_usage_common(
+        **common, metric_in_python=False
+    ) == rows * (ROW_PER_TREE - ROW_PER_TREE_OF_LIGHTGBM)
+
+
+@pytest.mark.parametrize(
+    ("eval_metric", "extra", "in_python"),
+    [
+        ("log_loss", {}, False),
+        ("accuracy", {}, False),
+        ("balanced_accuracy", {}, True),
+        ("log_loss", {"ag.generate_curves": True}, True),
+    ],
+)
+@pytest.mark.parametrize("generator", [{}, GENERATOR], ids=["frame", "sample"])
+def test_an_initialized_model_estimates_with_where_its_metric_is_computed(
+    tmp_path, monkeypatch, eval_metric, extra, in_python, generator
+):
+    """The model knows its metric, a static call does not: the model passes on whether LightGBM computes it,
+    on the path with the frame and on the one with a sample of it."""
+    rows = 100_000
+    X = pd.DataFrame((np.arange(rows * 2).reshape(rows, 2) % 3 + 1).astype("uint8"), columns=["a", "b"])
+    model = _multiclass(X, tmp_path, eval_metric, {**extra, **generator})
+    assert model._metric_in_python() is in_python
+    assert model._estimate_memory_usage_static_kwargs() == {"metric_in_python": in_python}
+    seen = {}
+    name = "_estimate_memory_usage_static_lite" if generator else "_estimate_memory_usage_static"
+    static = getattr(LGBModel, name).__func__
+
+    def recording(cls, **kwargs):
+        seen.update(kwargs)
+        return static(cls, **kwargs)
+
+    monkeypatch.setattr(LGBModel, name, classmethod(recording))
+    estimate = model.estimate_memory_usage(X=X, y=pd.Series(np.arange(rows) % 30))
+    assert seen["metric_in_python"] is in_python and seen["num_classes"] == 30
+    saved = 0 if in_python else rows * 30 * (ROW_PER_TREE - ROW_PER_TREE_OF_LIGHTGBM)
+    seen.pop("metric_in_python")
+    assert static(LGBModel, **seen) - estimate == saved
+
+
+def test_a_model_without_a_metric_of_lightgbm_for_its_problem_counts_the_metric_in_python(tmp_path):
+    X = _frame(**_narrow("uint8", n=3))
+    y = pd.Series(np.arange(ROWS) % 2)
+    for problem_type, eval_metric, in_python in [
+        ("binary", "roc_auc", False),
+        ("binary", "f1", True),
+        ("regression", "root_mean_squared_error", False),
+        ("regression", "r2", True),
+    ]:
+        model = LGBModel(path=str(tmp_path), name="m", problem_type=problem_type, eval_metric=eval_metric)
+        model.initialize(X=X, y=y)
+        assert model._metric_in_python() is in_python, (problem_type, eval_metric)
+
+
+def test_the_core_passes_nothing_for_a_model_that_names_nothing():
+    from autogluon.core.models import AbstractModel
+
+    assert AbstractModel._estimate_memory_usage_static_kwargs(object()) == {}

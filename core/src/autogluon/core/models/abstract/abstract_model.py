@@ -3077,6 +3077,7 @@ class AbstractModel(ModelBase, Tunable):
                     # reads the dtypes and the values the model will see
                     X_sample=X_sample,
                     dtypes_before=X.dtypes,
+                    **self._estimate_memory_usage_static_kwargs(),
                 )
                 self._memory_usage_estimate = memory_usage_estimate
                 return memory_usage_estimate
@@ -3498,8 +3499,13 @@ class AbstractModel(ModelBase, Tunable):
             problem_type=self.problem_type,
             num_classes=self.num_classes,
             hyperparameters=self._get_model_params(),
-            **kwargs,
+            **{**self._estimate_memory_usage_static_kwargs(), **kwargs},
         )
+
+    def _estimate_memory_usage_static_kwargs(self) -> dict:
+        """What an initialized model knows beyond its hyperparameters that its static estimates read, as
+        keyword arguments for them. A static estimate that is called without them assumes the worse case."""
+        return {}
 
     @classmethod
     def _estimate_memory_usage_static(

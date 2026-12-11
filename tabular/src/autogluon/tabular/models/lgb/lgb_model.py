@@ -58,11 +58,13 @@ _CATEGORY_LEVEL_BYTES = 128
 _ROW_BYTES = 96
 # What a fit holds per row for each tree of an iteration (one, or one per class of a multiclass task) while
 # LightGBM trains: the score as a double, the gradient and the hessian as floats, 16 bytes (measured: 15 to
-# 17 with 30 and 100 classes). A metric that is computed in Python works on copies of the predictions, and
-# more of them for a validation row: measured 24 bytes per row of the fit and 61 per validation row, which
-# is 43 per row where the validation data is as large as the data of the fit (a bag of two folds) and 29
-# with eight folds.
-_ROW_BYTES_PER_TREE = 44
+# 22 with 30 and 100 classes and a metric of LightGBM).
+_ROW_BYTES_PER_TREE = 24
+# The same where the metric is computed in Python (`feval`), which works on copies of the predictions, and
+# on more of them for a validation row: measured 24 bytes per row of the fit and 61 per validation row,
+# which is 43 per row where the validation data is as large as the data of the fit (a bag of two folds) and
+# 29 with eight folds.
+_ROW_BYTES_PER_TREE_PYTHON_METRIC = 44
 
 
 def _codes_itemsize(levels: int) -> int:
@@ -265,6 +267,19 @@ class LGBModel(AbstractModel):
         return get_default_searchspace(problem_type=self.problem_type)
 
     # Use specialized LightGBM metric if available (fast), otherwise use custom func generator
+    def _metric_in_python(self) -> bool:
+        """Whether a fit computes a metric in Python at every iteration: a stopping metric LightGBM has no
+        metric of its own for, or the metrics of the learning curves."""
+        if self.stopping_metric is None or self._get_ag_params().get("generate_curves", False):
+            return True
+        native = lgb_utils.convert_ag_metric_to_lgbm(
+            ag_metric_name=self.stopping_metric.name, problem_type=self.problem_type
+        )
+        return native is None
+
+    def _estimate_memory_usage_static_kwargs(self) -> dict:
+        return {"metric_in_python": self._metric_in_python()}
+
     def _get_stopping_metric_internal(self):
         stopping_metric = lgb_utils.convert_ag_metric_to_lgbm(
             ag_metric_name=self.stopping_metric.name, problem_type=self.problem_type
@@ -317,6 +332,7 @@ class LGBModel(AbstractModel):
             num_samples=X.shape[0],
             construction_mem_usage=frames + held["peak"],
             training_mem_usage=frames + held["bins"],
+            metric_in_python=kwargs.get("metric_in_python", True),
         )
 
     @staticmethod
@@ -372,6 +388,7 @@ class LGBModel(AbstractModel):
             num_samples=num_samples,
             construction_mem_usage=construction_mem_usage,
             training_mem_usage=training_mem_usage,
+            metric_in_python=kwargs.get("metric_in_python", True),
         )
 
     @classmethod
@@ -384,6 +401,7 @@ class LGBModel(AbstractModel):
         num_samples: int = 0,
         construction_mem_usage: int | float = 0,
         training_mem_usage: int | float = 0,
+        metric_in_python: bool = True,
     ) -> int:
         """
         Utility method to avoid code duplication
@@ -395,7 +413,10 @@ class LGBModel(AbstractModel):
           0 where neither the frame nor a sample of it is known (`_estimate_memory_usage_static_lite`).
         - while it trains: ``training_mem_usage``, the cells that are left then (the binned data and the
           copies of the frame), `_ROW_BYTES` per row and `_ROW_BYTES_PER_TREE` per row and tree of an
-          iteration. Many rows of few columns and many classes hold more in their rows than in their cells.
+          iteration, or `_ROW_BYTES_PER_TREE_PYTHON_METRIC` where the metric is computed in Python
+          (``metric_in_python``, which is assumed where the caller does not know the metric: the estimate
+          of an initialized model passes it). Many rows of few columns and many classes hold more in
+          their rows than in their cells.
         """
         if hyperparameters is None:
             hyperparameters = {}
@@ -407,10 +428,11 @@ class LGBModel(AbstractModel):
         )  # TODO: Extremely crude approximation, can be vastly improved
         n_trees_per_estimator = num_classes if num_classes > 2 else 1
         row_mem_usage = num_samples * _ROW_BYTES
+        row_bytes_per_tree = _ROW_BYTES_PER_TREE_PYTHON_METRIC if metric_in_python else _ROW_BYTES_PER_TREE
         data_mem_usage_bytes = max(
             data_mem_usage_bytes,
             construction_mem_usage + row_mem_usage,
-            training_mem_usage + row_mem_usage + num_samples * _ROW_BYTES_PER_TREE * n_trees_per_estimator,
+            training_mem_usage + row_mem_usage + num_samples * row_bytes_per_tree * n_trees_per_estimator,
         )
 
         max_bins = hyperparameters.get("max_bins", 255)
