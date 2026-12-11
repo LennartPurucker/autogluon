@@ -16,7 +16,9 @@ class PrepLGBModel(ModelAgnosticPrepMixin, LGBModel):
 
     @classmethod
     def _estimate_memory_usage_static_lite(cls, **kwargs) -> int:
-        kwargs.pop("X_sample", None)  # the factor below was set for the estimate from the shape of the frame
+        # the factor below was set for the estimate from the shape of the frame
+        kwargs.pop("X_sample", None)
+        kwargs.pop("dtypes_before", None)
         memory_usage = super()._estimate_memory_usage_static_lite(**kwargs)
         # FIXME: 1.5 runs OOM on kddcup09_appetency fold 2 repeat 0 prep_LightGBM_r49_BAG_L1
         return memory_usage * 2.0  # FIXME: For some reason this underestimates mem usage without this

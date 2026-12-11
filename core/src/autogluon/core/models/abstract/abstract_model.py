@@ -3073,7 +3073,10 @@ class AbstractModel(ModelBase, Tunable):
                     hyperparameters=hyperparameters,
                     problem_type=self.problem_type,
                     num_classes=self.num_classes,
-                    X_sample=X_sample,  # the dtypes and values the model will see, for an estimate that reads them
+                    # what the generator makes of a sample, and the dtypes it is given, for an estimate that
+                    # reads the dtypes and the values the model will see
+                    X_sample=X_sample,
+                    dtypes_before=X.dtypes,
                 )
                 self._memory_usage_estimate = memory_usage_estimate
                 return memory_usage_estimate

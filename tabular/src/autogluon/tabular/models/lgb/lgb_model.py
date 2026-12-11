@@ -46,23 +46,36 @@ _BIN_SAMPLE_BYTES_PER_VALUE = (8 + 4) * 1.5
 # with codes of one, two and four bytes) and once after it.
 _CATEGORY_WITH_MISSING_PEAK_BYTES = 24
 _CATEGORY_WITH_MISSING_HELD_BYTES = 8
-# The list LightGBM keeps of the levels of each category column: a pointer per level.
-_CATEGORY_LEVEL_BYTES = 8
+# What a fit holds per level of a category column: LightGBM keeps the levels of each column as a list, and
+# writes them into the text of the model, which it reads back when the training ends. Measured with a
+# million levels per column: 13 to 45 bytes per level once the dataset is built, 85 to 122 at the end.
+_CATEGORY_LEVEL_BYTES = 128
 # What a fit holds per row next to the cells of the data. Measured on 20 million rows of two columns, in
 # bytes per row: 11 for the dataset of LightGBM (label, row order), 22 while it trains next to the 16 of a
 # tree (below) and 3 for the validation data, so 36 outside a bag. The fit of a fold of a bag holds 52: its
 # label and the row labels of its frames come to 24. Sample weights add 24 more, 8 in LightGBM and 16 for
-# their Series: 76.
-_ROW_BYTES = 80
+# their Series, and rows that are sampled for each tree (`bagging_fraction`, GOSS) 12: 88.
+_ROW_BYTES = 96
 # What a fit holds per row for each tree of an iteration (one, or one per class of a multiclass task) while
 # LightGBM trains: the score as a double, the gradient and the hessian as floats, 16 bytes (measured: 15 to
-# 17 with 30 and 100 classes). A metric that is computed in Python takes a copy of the predictions:
-# measured 20 to 22 bytes.
-_ROW_BYTES_PER_TREE = 24
+# 17 with 30 and 100 classes). A metric that is computed in Python works on copies of the predictions, and
+# more of them for a validation row: measured 24 bytes per row of the fit and 61 per validation row, which
+# is 43 per row where the validation data is as large as the data of the fit (a bag of two folds) and 29
+# with eight folds.
+_ROW_BYTES_PER_TREE = 44
+
+
+def _codes_itemsize(levels: int) -> int:
+    """Bytes of a code of a category with `levels` levels (int8 up to 127 of them, as pandas picks it)."""
+    return 1 if levels <= 127 else 2 if levels <= 32_767 else 4 if levels <= 2_147_483_647 else 8
 
 
 def dataset_construction_bytes(
-    X: DataFrame, max_bin: int | None = 255, bin_sample_rows: int | None = _BIN_SAMPLE_ROWS, rows: int | None = None
+    X: DataFrame,
+    max_bin: int | None = 255,
+    bin_sample_rows: int | None = _BIN_SAMPLE_ROWS,
+    rows: int | None = None,
+    dtypes_before: pd.Series | None = None,
 ) -> dict[str, int]:
     """Bytes LightGBM holds for ``X`` while it builds its dataset from it, by what holds them.
 
@@ -90,38 +103,58 @@ def dataset_construction_bytes(
       pandas, the array with what pandas still holds, and the array with the sample and the bins.
     - ``frame``: the values of these columns as the frame holds them (the codes of a category column, and a
       sparse column as a dense one), for the copies a fit makes of the frame.
+    - ``levels``: what the fit holds for the levels of the category columns, while the dataset is built and
+      until the training ends. It is not part of ``peak``.
 
     A column that is neither numeric, bool nor category does not reach LightGBM (the model takes these raw
     types only) and is left out. A column the model drops for another reason is counted, which is the safe
     side: a constant one, or one of a nullable or an Arrow dtype, which the feature generators of AutoGluon
     do not make.
 
-    With `rows`, ``X`` is a sample of the rows of a frame of `rows` rows, and the bytes are those of that
-    frame. A sample does not show that a column has no missing value, and the dtype a feature generator
-    gives a column can follow its values (two values make a bool), so every category column counts as one
-    with a missing value and the array as float64. `max_bin` and `bin_sample_rows` are the parameters of
-    LightGBM, where None is its default.
+    With `rows`, ``X`` is what a feature generator made of a sample of the rows of a frame of `rows` rows,
+    and the bytes are those of what it makes of that frame. A sample shows a frame as narrower than it can
+    be, so it is read for the wider case:
+
+    - Every category column counts as one with a missing value, and the array as float64.
+    - A category column has the levels of the sample. Where `dtypes_before`, the dtypes of the frame the
+      generator is given, has a category column of that name, its levels are the bound; without one the
+      codes are as wide as `rows` levels need.
+    - A generator can give a column a dtype by its values (two values make a bool). A numeric column that
+      is narrower than the column of its name in `dtypes_before` counts with that dtype, and none of its
+      values as zero.
+
+    A column the generator drops on the sample only (one value in a thousand rows) is not counted.
+    `max_bin` and `bin_sample_rows` are the parameters of LightGBM; a value that is not a number (None, a
+    search space) counts as its default.
     """
     sampled = rows is not None
     rows = rows if sampled else X.shape[0]
-    max_bin = 255 if max_bin is None else max_bin
-    bin_sample_rows = _BIN_SAMPLE_ROWS if bin_sample_rows is None else bin_sample_rows
+    max_bin = max_bin if _is_number(max_bin) else 255
+    bin_sample_rows = bin_sample_rows if _is_number(bin_sample_rows) else _BIN_SAMPLE_ROWS
     float64 = np.dtype(np.float64)
     dtypes = {float64 if sampled else np.dtype(np.float32)}
-    kept, category, pandas, pandas_held, frame, levels = [], [], 0, 0, 0, 0
-    for position, dtype in enumerate(X.dtypes):
+    kept, category, widened, pandas, pandas_held, frame, levels = [], [], [], 0, 0, 0, 0
+    before = dict(dtypes_before.items()) if sampled and dtypes_before is not None else {}
+    for position, (name, dtype) in enumerate(X.dtypes.items()):
         if isinstance(dtype, pd.CategoricalDtype):
             codes = X.iloc[:, position].array.codes
+            itemsize, column_levels = codes.itemsize, len(dtype.categories)
+            if sampled:
+                if isinstance(before.get(name), pd.CategoricalDtype):
+                    column_levels = max(column_levels, len(before[name].categories))
+                    itemsize = max(itemsize, _codes_itemsize(column_levels))
+                else:
+                    itemsize = max(itemsize, _codes_itemsize(rows))
             if sampled or (codes.size and codes.min() < 0):  # -1 is the code of a missing value
                 dtypes.add(float64)
-                pandas += _CATEGORY_WITH_MISSING_PEAK_BYTES + codes.itemsize
+                pandas += _CATEGORY_WITH_MISSING_PEAK_BYTES + itemsize
                 pandas_held += _CATEGORY_WITH_MISSING_HELD_BYTES
             else:
                 dtypes.add(codes.dtype)
-                pandas += 3 * codes.itemsize + 1
-                pandas_held += codes.itemsize
-            frame += codes.itemsize
-            levels += len(dtype.categories)
+                pandas += 3 * itemsize + 1
+                pandas_held += itemsize
+            frame += itemsize
+            levels += column_levels
             category.append(len(kept))
             kept.append(position)
             continue
@@ -129,8 +162,13 @@ def dataset_construction_bytes(
         scalar = np.dtype(dtype.type)
         if scalar.kind not in "biuf":
             continue
+        if name in before and not isinstance(before[name], pd.CategoricalDtype):
+            scalar_before = np.dtype(before[name].type)
+            if scalar_before.kind in "biuf" and scalar_before.itemsize > scalar.itemsize:
+                scalar = scalar_before
+                widened.append(len(kept))
         dtypes.add(scalar if scalar.itemsize <= 8 else float64)
-        frame += scalar.itemsize
+        frame += min(scalar.itemsize, 8)
         kept.append(position)
     cells = rows * len(kept)
     bytes_per_bin = 1 if max_bin <= 255 else 2 if max_bin <= 65_535 else 4
@@ -138,11 +176,15 @@ def dataset_construction_bytes(
         "dense": cells * np.result_type(*dtypes).itemsize,
         "bins": cells * bytes_per_bin,
         "sample": int(
-            min(rows, bin_sample_rows) * len(kept) * _nonzero_share(X, kept, category) * _BIN_SAMPLE_BYTES_PER_VALUE
+            min(rows, bin_sample_rows)
+            * len(kept)
+            * _nonzero_share(X, kept, category, widened)
+            * _BIN_SAMPLE_BYTES_PER_VALUE
         ),
-        "pandas": rows * pandas + levels * _CATEGORY_LEVEL_BYTES,
-        "pandas_held": rows * pandas_held + levels * _CATEGORY_LEVEL_BYTES,
+        "pandas": rows * pandas,
+        "pandas_held": rows * pandas_held,
         "frame": rows * frame,
+        "levels": levels * _CATEGORY_LEVEL_BYTES,
     }
     held["peak"] = max(
         held["pandas"], held["dense"] + held["pandas_held"], held["dense"] + held["bins"] + held["sample"]
@@ -150,9 +192,14 @@ def dataset_construction_bytes(
     return held
 
 
-def _nonzero_share(X: DataFrame, kept: list[int], category: list[int]) -> float:
+def _is_number(value: object) -> bool:
+    return isinstance(value, (int, float, np.integer, np.floating)) and not isinstance(value, bool)
+
+
+def _nonzero_share(X: DataFrame, kept: list[int], category: list[int], not_zero: list[int] | tuple = ()) -> float:
     """The share of the cells of the columns `kept` (positions) that LightGBM does not read as zero, from
-    `_NONZERO_PROBE_ROWS` rows. `category` are the places in `kept` of the category columns."""
+    `_NONZERO_PROBE_ROWS` rows. `category` are the places in `kept` of the category columns, and `not_zero`
+    those of the numeric columns that count as never zero."""
     rows = X.shape[0]
     if rows == 0 or not kept:
         return 0.0
@@ -164,13 +211,14 @@ def _nonzero_share(X: DataFrame, kept: list[int], category: list[int]) -> float:
         probe = X
     if len(kept) < X.shape[1]:
         probe = probe.iloc[:, kept]
-    nonzero = 0
-    is_category = np.zeros(len(kept), dtype=bool)
-    is_category[category] = True
+    nonzero = probe.shape[0] * len(not_zero)
+    is_read = np.ones(len(kept), dtype=bool)  # the numeric columns whose values are read
+    is_read[category] = False
+    is_read[list(not_zero)] = False
     for place in category:
         nonzero += int(np.count_nonzero(probe.iloc[:, place].array.codes))  # -1, a missing value, counts
-    if not is_category.all():
-        numeric = probe.iloc[:, ~is_category]
+    if is_read.any():
+        numeric = probe.iloc[:, is_read]
         nonzero += int(np.count_nonzero(numeric.to_numpy(dtype=np.float64, na_value=np.nan)))
     return nonzero / probe.size
 
@@ -257,15 +305,10 @@ class LGBModel(AbstractModel):
             Memory usage peaks during model saving, with the peak consuming approximately 2-4x the size of the model in memory.
         """
         data_mem_usage = get_approximate_df_mem_usage(X).sum()
-        params = hyperparameters or {}
-        held = dataset_construction_bytes(
-            X,
-            max_bin=params.get("max_bin", params.get("max_bins")),
-            bin_sample_rows=params.get("bin_construct_sample_cnt"),
-        )
+        held = dataset_construction_bytes(X, **cls._bin_parameters(hyperparameters))
         # Next to what LightGBM holds, the fit holds the frame it was given twice more: the rows of the fit
         # taken from it, and their preprocessed copy.
-        frames = 2 * data_mem_usage
+        frames = 2 * data_mem_usage + held["levels"]
         return cls._estimate_memory_usage_common(
             num_features=X.shape[1],
             data_mem_usage=data_mem_usage,
@@ -275,6 +318,17 @@ class LGBModel(AbstractModel):
             construction_mem_usage=frames + held["peak"],
             training_mem_usage=frames + held["bins"],
         )
+
+    @staticmethod
+    def _bin_parameters(hyperparameters: dict | None) -> dict:
+        """The parameters of LightGBM that :func:`dataset_construction_bytes` reads, where the name of
+        LightGBM (`max_bin`) counts before its alias."""
+        params = hyperparameters or {}
+        max_bin = params.get("max_bin")
+        return {
+            "max_bin": max_bin if _is_number(max_bin) else params.get("max_bins"),
+            "bin_sample_rows": params.get("bin_construct_sample_cnt"),
+        }
 
     @classmethod
     def _estimate_memory_usage_static_lite(
@@ -290,10 +344,11 @@ class LGBModel(AbstractModel):
 
         Only the shape of the frame the fit will hold is known then, and its cells count with
         `num_bytes_per_cell`. `X_sample` is what the generator makes of a sample of the rows
-        (`AbstractModel.estimate_memory_usage` passes it). With it the estimate is at least what the fit
-        holds for a frame with the dtypes of the sample and its share of values that are not zero
-        (:func:`dataset_construction_bytes` with `rows`), with one more copy of the frame than a model
-        without a generator holds: the output of the generator.
+        (`AbstractModel.estimate_memory_usage` passes it, with the dtypes of the frame the generator is
+        given as `dtypes_before`). With it the estimate is at least what the fit holds for a frame with the
+        columns of the sample and its share of values that are not zero, read for the wider case where a
+        sample cannot show the dtype (:func:`dataset_construction_bytes` with `rows`), with one more copy
+        of the frame than a model without a generator holds: the output of the generator.
         """
         data_mem_usage = num_samples * num_features * num_bytes_per_cell
         X_sample = kwargs.get("X_sample")
@@ -301,14 +356,13 @@ class LGBModel(AbstractModel):
             # the copies of the frame and the bins
             construction_mem_usage, training_mem_usage = 0, 3 * data_mem_usage + num_samples * num_features
         else:
-            params = hyperparameters or {}
             held = dataset_construction_bytes(
                 X_sample,
-                max_bin=params.get("max_bin", params.get("max_bins")),
-                bin_sample_rows=params.get("bin_construct_sample_cnt"),
                 rows=num_samples,
+                dtypes_before=kwargs.get("dtypes_before"),
+                **cls._bin_parameters(hyperparameters),
             )
-            frames = 3 * held["frame"]
+            frames = 3 * held["frame"] + held["levels"]
             construction_mem_usage, training_mem_usage = frames + held["peak"], frames + held["bins"]
         return cls._estimate_memory_usage_common(
             num_features=num_features,
