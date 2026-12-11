@@ -35,22 +35,63 @@ def dense_conversion_bytes(X: DataFrame) -> int:
     """Bytes LightGBM holds for ``X`` while it builds its dataset: the dense array and the binned data.
 
     LightGBM converts a frame into one dense array before it bins it (``lightgbm.basic._data_from_pandas``).
-    The array has one dtype for all columns: ``np.result_type`` over the columns and float32, where a category
-    column counts with the dtype of its codes, or as float64 when it has a missing value. That is float32 when
-    every column fits into it and float64 otherwise, so a frame of narrow columns next to one float64 column,
-    such as uint8 n-gram counts and one numeric feature, takes eight times its size. The binned data adds up to
-    one byte per cell while the array is still held.
+    The array has one dtype for all columns: ``np.result_type`` over the scalar types of the columns and
+    float32, where a category column counts with the dtype of its codes, or as float64 when it has a missing
+    value. That is float32 when every column fits into it and float64 otherwise, so a frame of narrow columns
+    next to one float64 column, such as uint8 n-gram counts and one numeric feature, takes eight times its
+    size. Where the frame is one block of that dtype already, the array is a view of it and the bytes are
+    counted twice, which is the safe side. The binned data adds one byte per cell while the array is still
+    held, with up to 255 bins per feature (the default), and two with more.
     """
+    float64 = np.dtype(np.float64)
     dtypes = {np.dtype(np.float32)}
     for position, dtype in enumerate(X.dtypes):
+        if float64 in dtypes:
+            break  # no column raises the result above float64
         if isinstance(dtype, pd.CategoricalDtype):
             column = X.iloc[:, position]
-            dtypes.add(np.dtype(np.float64) if column.hasnans else column.cat.codes.dtype)
-        elif isinstance(dtype, np.dtype) and dtype.kind in "biuf":
-            dtypes.add(dtype)
-        else:
-            dtypes.add(np.dtype(np.float64))
+            dtypes.add(float64 if column.hasnans else column.cat.codes.dtype)
+            continue
+        try:
+            # the scalar type, as LightGBM reads it: that of the values for a nullable or a sparse column
+            scalar = np.dtype(dtype.type)
+        except TypeError:
+            scalar = float64
+        dtypes.add(scalar if scalar.kind in "biuf" and scalar.itemsize <= 8 else float64)
     return X.shape[0] * X.shape[1] * (np.result_type(*dtypes).itemsize + 1)
+
+
+# Rows LightGBM reads to find the bins of the features (its parameter `bin_construct_sample_cnt`), and the rows
+# of a frame that are read here to see how many of its cells are zero.
+_BIN_SAMPLE_ROWS = 200_000
+_NONZERO_PROBE_ROWS = 1_000
+# A value LightGBM keeps of a sampled row: the value as a double and its row as an int, in vectors that grow
+# by doubling, which is 1.5 times their content on average.
+_BIN_SAMPLE_BYTES_PER_VALUE = (8 + 4) * 1.5
+
+
+def bin_sample_bytes(X: DataFrame) -> int:
+    """Bytes LightGBM holds for the sample of ``X`` it finds the bins of the features from.
+
+    LightGBM reads up to `bin_construct_sample_cnt` rows of the dense array and keeps, per feature, the values
+    that are not zero with their rows, while the dense array is held and the binned data is allocated. For data
+    that is mostly zero, such as n-gram counts, that is little. For narrow columns that are mostly not zero it
+    is more than the dense array: 12 bytes and more per value against 4 or 8.
+
+    The share of cells that are not zero is read from `_NONZERO_PROBE_ROWS` rows spread over the frame. A missing
+    value is not zero, and a column that is not numeric counts as never zero.
+    """
+    rows, columns = X.shape
+    if rows == 0 or columns == 0:
+        return 0
+    probe = X.iloc[:: max(1, rows // _NONZERO_PROBE_ROWS)]
+    numeric = probe.select_dtypes(include=["number", "bool"])
+    try:
+        nonzero = np.count_nonzero(numeric.to_numpy(dtype=np.float64, na_value=np.nan))
+    except (TypeError, ValueError):
+        nonzero = numeric.size
+    nonzero += probe.shape[0] * (columns - numeric.shape[1])
+    return int(min(rows, _BIN_SAMPLE_ROWS) * columns * (nonzero / probe.size) * _BIN_SAMPLE_BYTES_PER_VALUE)
 
 
 # TODO: Save dataset to binary and reload for HPO. This will avoid the memory spike overhead when training each model and instead it will only occur once upon saving the dataset.
@@ -140,7 +181,7 @@ class LGBModel(AbstractModel):
             data_mem_usage=data_mem_usage,
             hyperparameters=hyperparameters,
             num_classes=num_classes,
-            dense_mem_usage=dense_conversion_bytes(X),
+            dense_mem_usage=dense_conversion_bytes(X) + bin_sample_bytes(X),
         )
 
     @classmethod
