@@ -5,6 +5,7 @@ import math
 import pickle
 import sys
 import time
+import warnings
 
 import numpy as np
 import pandas as pd
@@ -23,6 +24,79 @@ from .compilers.native import RFNativeCompiler
 from .compilers.onnx import RFOnnxCompiler
 
 logger = logging.getLogger(__name__)
+
+OOB_COPY_MAX_BYTES = 2**30
+"""The out-of-bag rows of the trees that predict at one time are copied out of the data up to this size together.
+Above it a tree predicts every row of the data in place and its out-of-bag rows are taken from the result."""
+OOB_PREDICTIONS_MAX_BYTES = 2**30
+"""The predictions of the trees that predict at one time take at most this much memory, or one tree predicts."""
+
+
+def forest_oob_predictions(forest, X: np.ndarray, *, copy_max_bytes: int = OOB_COPY_MAX_BYTES) -> np.ndarray | None:
+    """The out-of-bag predictions of a fitted sklearn forest: what its ``_compute_oob_predictions`` returns.
+
+    sklearn predicts tree after tree in one thread and copies the out-of-bag rows of ``X`` for each tree, about a
+    third of the data. On wide data these copies take far longer than the trees took to fit, and no time limit
+    counts them. Here the trees predict in the threads of the forest, and a tree predicts every row of ``X`` in
+    place when the copies would be large. The predictions are summed in the order of the trees, so the result is
+    the one of sklearn and does not depend on the threads.
+
+    Returns ``None`` for a forest or data this function does not cover (sparse data, a forest without the sklearn
+    internals read here): the caller then asks sklearn.
+    """
+    import sklearn
+    from joblib import Parallel, delayed
+    from scipy.sparse import issparse
+
+    try:
+        from sklearn.ensemble._forest import _generate_unsampled_indices, _get_n_samples_bootstrap
+    except ImportError:
+        return None
+    predict_tree = getattr(type(forest), "_get_oob_predictions", None)
+    if predict_tree is None or issparse(X) or not hasattr(forest, "estimators_"):
+        return None
+    n_samples, n_outputs = X.shape[0], forest.n_outputs_
+    # sklearn>=1.9 draws the bootstrap of a tree with the sample weights of the fit
+    weighted = parse_version(sklearn.__version__).release >= (1, 9)
+    if weighted and not hasattr(forest, "_sample_weight"):
+        return None
+    weight_args = (forest._sample_weight,) if weighted else ()
+    n_samples_bootstrap = getattr(forest, "_n_samples_bootstrap", None)
+    if n_samples_bootstrap is None:
+        n_samples_bootstrap = _get_n_samples_bootstrap(n_samples, forest.max_samples, *weight_args)
+    # one count per output, the same for every output; a fitted forest with one output holds a plain number
+    n_classes = int(np.atleast_1d(forest.n_classes_)[0]) if hasattr(forest, "n_classes_") else 1
+    oob_pred = np.zeros(shape=(n_samples, n_classes, n_outputs), dtype=np.float64)
+    n_oob_pred = np.zeros((n_samples, n_outputs), dtype=np.int64)
+
+    threads = max(1, min(effective_n_jobs(forest.n_jobs), len(forest.estimators_)))
+    threads = min(threads, max(1, OOB_PREDICTIONS_MAX_BYTES // max(1, oob_pred.nbytes)))
+    # about e**-1 of the rows are out of the bag of a tree
+    in_place = threads * 0.37 * n_samples * X.shape[1] * X.itemsize > copy_max_bytes
+
+    def predict(estimator):
+        unsampled = _generate_unsampled_indices(estimator.random_state, n_samples, n_samples_bootstrap, *weight_args)
+        if in_place:
+            return unsampled, predict_tree(estimator, X)[unsampled]
+        return unsampled, predict_tree(estimator, X[unsampled, :])
+
+    estimators = forest.estimators_
+    with Parallel(n_jobs=threads, require="sharedmem") as parallel:  # threads, whatever backend is configured
+        for start in range(0, len(estimators), threads):
+            for unsampled, y_pred in parallel(delayed(predict)(e) for e in estimators[start : start + threads]):
+                oob_pred[unsampled, ...] += y_pred
+                n_oob_pred[unsampled, :] += 1
+    for k in range(n_outputs):
+        if (n_oob_pred == 0).any():
+            warnings.warn(
+                "Some inputs do not have OOB scores. This probably means too few trees were used to compute any "
+                "reliable OOB estimates.",
+                UserWarning,
+                stacklevel=2,
+            )
+            n_oob_pred[n_oob_pred == 0] = 1
+        oob_pred[..., k] /= n_oob_pred[..., [k]]
+    return oob_pred
 
 
 class RFModel(AbstractModel):
@@ -393,8 +467,7 @@ class RFModel(AbstractModel):
                 y = np.ascontiguousarray(y, dtype=np.float64)
             if self._is_sklearn_1():
                 # sklearn >= 1.0
-                # TODO: Can instead do `_compute_oob_predictions` but requires post-processing. Skips scoring func.
-                self.model._set_oob_score_and_attributes(X, y)
+                self._set_oob_predictions(X, y)
             else:
                 # sklearn < 1.0
                 # TODO: Remove once sklearn < 1.0 support is dropped
@@ -422,11 +495,14 @@ class RFModel(AbstractModel):
 
             n_samples = len(y)
 
-            # sklearn>=1.9 requires an explicit `sample_weight`; the bootstrap here is unweighted.
-            weight_args = (None,) if parse_version(sklearn.__version__).release >= (1, 9) else ()
+            # sklearn>=1.9 draws the bootstrap of a tree with the sample weights of the fit, which the forest keeps
+            weighted = parse_version(sklearn.__version__).release >= (1, 9)
+            weight_args = (getattr(self.model, "_sample_weight", None),) if weighted else ()
 
             n_predictions = np.zeros(n_samples)
-            n_samples_bootstrap = _get_n_samples_bootstrap(n_samples, self.model.max_samples, *weight_args)
+            n_samples_bootstrap = getattr(self.model, "_n_samples_bootstrap", None)
+            if n_samples_bootstrap is None:
+                n_samples_bootstrap = _get_n_samples_bootstrap(n_samples, self.model.max_samples, *weight_args)
             for estimator in self.model.estimators_:
                 unsampled_indices = _generate_unsampled_indices(
                     estimator.random_state, n_samples, n_samples_bootstrap, *weight_args
@@ -446,6 +522,23 @@ class RFModel(AbstractModel):
                 y_oof_pred_proba[inds] = np.take(col_mean, inds[1])
 
         return self._convert_proba_to_unified_form(y_oof_pred_proba)
+
+    def _set_oob_predictions(self, X: np.ndarray, y: np.ndarray) -> None:
+        """Set the out-of-bag predictions on the forest, as its ``_set_oob_score_and_attributes`` does, without
+        the out-of-bag score, which is not read."""
+        oob_pred = forest_oob_predictions(self.model, X)
+        if oob_pred is None:
+            self.model._set_oob_score_and_attributes(X, y)
+            return
+        if hasattr(self.model, "n_classes_"):  # a classifier: (n_samples, n_classes) for one output
+            if oob_pred.shape[-1] == 1:
+                oob_pred = oob_pred.squeeze(axis=-1)
+            self.model.oob_decision_function_ = oob_pred
+        else:  # a regressor: (n_samples,) for one output
+            oob_pred = oob_pred.squeeze(axis=1)
+            if oob_pred.shape[-1] == 1:
+                oob_pred = oob_pred.squeeze(axis=-1)
+            self.model.oob_prediction_ = oob_pred
 
     def _get_maximum_resources(self) -> dict[str, int | float]:
         # no GPU support
