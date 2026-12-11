@@ -1025,38 +1025,51 @@ class ParallelFoldFittingStrategy(FoldFittingStrategy):
             self.bagged_ensemble_model._add_child_num_gpus(num_gpus=child_num_gpus)
 
     def _run_parallel(self, X, y, X_pseudo, y_pseudo, model_base_ref, time_limit_fold, head_node_id):
-        job_refs = []
+        """Fit the folds, `num_parallel_jobs` at a time.
+
+        Ray gets a fold when one of the folds before it returned, so the folds that fit at one time are the
+        ones memory, the time limit of a fold and the GPU slots were planned for. Handing Ray every fold at
+        once leaves that number to the CPUs Ray counts: a Ray with more CPUs than the bag was given (one that
+        was running before the fit, a cluster) fits more folds at a time than the plan.
+        """
         job_fold_map = {}
+        job_slot_map = {}
         gpu_assignments = {}
+        pending = list(enumerate(self.jobs))
+        free_slots = list(range(max(1, int(self.num_parallel_jobs))))
+        unfinished = []
 
-        # spread the task
-        for task_id, job in enumerate(self.jobs):
-            fold_ctx = job
-            ref = self._fit(
-                model_base_ref=model_base_ref,
-                X_ref=X,
-                y_ref=y,
-                X_pseudo_ref=X_pseudo,
-                y_pseudo_ref=y_pseudo,
-                time_limit_fold=time_limit_fold,
-                task_id=task_id,
-                fold_ctx=fold_ctx,
-                gpu_assignments=gpu_assignments,
-                resources=self.resources,
-                resources_model=self.resources_model,
-                head_node_id=head_node_id,
-                kwargs=self.model_base_kwargs,
-            )
-            job_fold_map[ref] = fold_ctx
-            job_refs.append(ref)
+        while pending or unfinished:
+            # spread the tasks over the free slots
+            while pending and free_slots:
+                task_id, fold_ctx = pending.pop(0)
+                slot = free_slots.pop(0)
+                ref = self._fit(
+                    model_base_ref=model_base_ref,
+                    X_ref=X,
+                    y_ref=y,
+                    X_pseudo_ref=X_pseudo,
+                    y_pseudo_ref=y_pseudo,
+                    time_limit_fold=time_limit_fold,
+                    task_id=task_id,
+                    fold_ctx=fold_ctx,
+                    gpu_assignments=gpu_assignments,
+                    resources=self.resources,
+                    resources_model=self.resources_model,
+                    head_node_id=head_node_id,
+                    kwargs=self.model_base_kwargs,
+                    gpu_slot=slot,
+                )
+                job_fold_map[ref] = fold_ctx
+                job_slot_map[ref] = slot
+                unfinished.append(ref)
 
-        # update ensemble whenever a model return
-        unfinished = job_refs
-        while unfinished:
+            # update ensemble whenever a model return
             finished, unfinished = self.ray.wait(unfinished, num_returns=1)
             finished = finished[0]
             fold_ctx = job_fold_map.get(finished, None)
             self._process_fold_results(finished, unfinished, fold_ctx)
+            free_slots.append(job_slot_map[finished])
 
         self._update_bagged_ensemble_child_resources()
         self._update_bagged_ensemble_times()
@@ -1209,7 +1222,13 @@ class ParallelFoldFittingStrategy(FoldFittingStrategy):
         head_node_id: str,
         kwargs: dict,
         resources_model: dict = None,
+        gpu_slot: int | None = None,
     ):
+        """Hand one fold to Ray.
+
+        `gpu_slot` is the slot of the GPU plan the fold runs in, for the caller that knows which slot is
+        free; without it the slots go around by `task_id`.
+        """
         if resources_model is None:
             resources_model = resources
         fold, folds_finished, folds_left, folds_to_fit, is_last_fold, model_name_suffix, random_seed = (
@@ -1239,7 +1258,7 @@ class ParallelFoldFittingStrategy(FoldFittingStrategy):
         if gpus_per_task >= 1:
             gpus_per_task = int(gpus_per_task)
         gpu_assignments[task_id] = self._calculate_gpu_assignment(
-            task_id=task_id, gpus_per_task=gpus_per_task, total_gpus=self.num_gpus
+            task_id=task_id if gpu_slot is None else gpu_slot, gpus_per_task=gpus_per_task, total_gpus=self.num_gpus
         )
         return self._ray_fit.options(
             **resources,
@@ -1355,6 +1374,12 @@ class ParallelFoldFittingStrategy(FoldFittingStrategy):
             resources["num_gpus"] = 0
         num_parallel_jobs = resources_info.get("num_parallel_jobs")
         batches = resources_info.get("batches")
+        if num_parallel_jobs > user_specified_num_folds_parallel:
+            # The folds at a time that were asked for, lowered to what memory holds, are the limit. A fold gets
+            # whole CPUs, so more folds can fit the CPUs than that (6 CPUs and 4 folds at a time: 1 CPU per fold,
+            # 6 folds), and CPUs given per fold by the user say nothing about memory.
+            num_parallel_jobs = user_specified_num_folds_parallel
+            batches = math.ceil(num_jobs / num_parallel_jobs)
 
         # renname key to match ray job requirement
         resources["num_cpus"] = resources.pop("cpu")

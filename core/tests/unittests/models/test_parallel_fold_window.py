@@ -1,0 +1,223 @@
+"""The folds a bag fits at one time are the ones it planned, whatever the CPUs Ray counts."""
+
+from __future__ import annotations
+
+import importlib
+import os
+import sys
+import time
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from autogluon.core.models import AbstractModel, BaggedEnsembleModel
+from autogluon.core.models.ensemble.fold_fitting_strategy import ParallelLocalFoldFittingStrategy
+
+
+class _Model(AbstractModel):
+    def get_minimum_resources(self, **kwargs):
+        return {"num_cpus": 1, "num_gpus": 0}
+
+    def _get_default_resources(self):
+        return 1, 0
+
+
+def _strategy(
+    *, num_cpus: int, num_folds_parallel: int, num_jobs: int = 8, num_gpus: int = 0, ag_args_fit: dict | None = None
+) -> ParallelLocalFoldFittingStrategy:
+    pytest.importorskip("ray")
+    X = pd.DataFrame({"a": [1.0, 2.0, 3.0, 4.0]})
+    y = pd.Series([10.0, 20.0, 30.0, 40.0])
+    model_base = _Model(hyperparameters={"ag_args_fit": ag_args_fit or {}})
+    return ParallelLocalFoldFittingStrategy(
+        num_jobs=num_jobs,
+        num_folds_parallel=num_folds_parallel,
+        model_base=model_base,
+        model_base_kwargs={},
+        bagged_ensemble_model=BaggedEnsembleModel(model_base, hyperparameters={}),
+        X=X,
+        y=y,
+        X_pseudo=None,
+        y_pseudo=None,
+        sample_weight=None,
+        time_start=time.time(),
+        time_limit=None,
+        models=[],
+        oof_pred_proba=np.array([]),
+        oof_pred_model_repeats=np.array([]),
+        save_folds=True,
+        num_cpus=num_cpus,
+        num_gpus=num_gpus,
+    )
+
+
+@pytest.mark.parametrize(
+    ("num_cpus", "num_folds_parallel", "cpus_per_fold"),
+    [(6, 4, 1), (7, 4, 1), (10, 4, 2), (8, 3, 2), (8, 5, 1), (8, 4, 2), (8, 8, 1), (8, 2, 4), (8, 1, 8)],
+)
+def test_the_folds_at_a_time_are_the_ones_asked_for(num_cpus, num_folds_parallel, cpus_per_fold):
+    """A fold gets whole CPUs, so the CPUs hold more folds than were asked for where they do not divide:
+    6 CPUs and 4 folds at a time give 1 CPU per fold, and 6 such folds fit the CPUs."""
+    strategy = _strategy(num_cpus=num_cpus, num_folds_parallel=num_folds_parallel)
+    assert strategy.num_parallel_jobs == num_folds_parallel
+    assert strategy.batches == -(-8 // num_folds_parallel)
+    assert strategy.resources["num_cpus"] == cpus_per_fold
+
+
+def test_cpus_given_per_fold_do_not_raise_the_folds_at_a_time():
+    """`num_cpus` of a fold, set by the user, says how many CPUs a fold has and not how many folds memory holds."""
+    strategy = _strategy(num_cpus=8, num_folds_parallel=2, ag_args_fit={"num_cpus": 1})
+    assert strategy.resources["num_cpus"] == 1
+    assert strategy.num_parallel_jobs == 2 and strategy.batches == 4
+    # and they still lower it: two folds of 4 CPUs fit 8 CPUs
+    strategy = _strategy(num_cpus=8, num_folds_parallel=8, ag_args_fit={"num_cpus": 4})
+    assert strategy.num_parallel_jobs == 2 and strategy.batches == 4
+
+
+def test_gpu_folds_at_a_time_are_the_ones_asked_for():
+    strategy = _strategy(num_cpus=6, num_gpus=1, num_folds_parallel=4)
+    assert strategy.num_parallel_jobs == 4 and strategy.batches == 2
+    assert strategy.resources == {"num_cpus": 1, "num_gpus": 0.25}
+
+
+class _Ray:
+    """A Ray that runs nothing: `wait` returns the fold handed over last, and records how many were out."""
+
+    def __init__(self):
+        self.most_at_a_time = 0
+
+    def wait(self, refs, num_returns):
+        assert num_returns == 1 and refs
+        self.most_at_a_time = max(self.most_at_a_time, len(refs))
+        return [refs[-1]], refs[:-1]
+
+
+def _run(strategy: ParallelLocalFoldFittingStrategy, monkeypatch, *, num_jobs: int = 8) -> tuple[_Ray, list, list]:
+    """Run the folds of a bag on a Ray that fits nothing. Returns the Ray, the (task, slot) pairs in the order
+    Ray got them, and the tasks in the order they returned."""
+    ray, handed, returned = _Ray(), [], []
+
+    def fit(*, task_id, gpu_slot, fold_ctx, **kwargs):
+        assert fold_ctx == {"fold": task_id}
+        handed.append((task_id, gpu_slot))
+        return f"ref{task_id}"
+
+    def process(finished, unfinished, fold_ctx):
+        assert finished == f"ref{fold_ctx['fold']}" and finished not in unfinished
+        returned.append(fold_ctx["fold"])
+
+    monkeypatch.setattr(strategy, "ray", ray)
+    monkeypatch.setattr(strategy, "_fit", fit)
+    monkeypatch.setattr(strategy, "_process_fold_results", process)
+    monkeypatch.setattr(strategy, "_update_bagged_ensemble_child_resources", lambda: None)
+    monkeypatch.setattr(strategy, "_update_bagged_ensemble_times", lambda: None)
+    for fold in range(num_jobs):
+        strategy.schedule_fold_model_fit({"fold": fold})
+    strategy._run_parallel(None, None, None, None, None, None, None)
+    return ray, handed, returned
+
+
+@pytest.mark.parametrize("num_folds_parallel", [1, 2, 3, 4, 8])
+def test_ray_gets_a_fold_when_a_fold_before_it_returned(num_folds_parallel, monkeypatch):
+    strategy = _strategy(num_cpus=8, num_folds_parallel=num_folds_parallel)
+    ray, handed, returned = _run(strategy, monkeypatch)
+    assert ray.most_at_a_time == num_folds_parallel
+    assert [task for task, _ in handed] == list(range(8)), "every fold, in its order"
+    assert sorted(returned) == list(range(8))
+
+
+def test_a_fold_runs_in_the_slot_that_came_free(monkeypatch):
+    """The GPUs of a fold are those of its slot. The fold handed over last returns first here, so the fold
+    after it gets that slot, where going around by task would put it into a slot that is still taken."""
+    strategy = _strategy(num_cpus=8, num_folds_parallel=2, num_jobs=4)
+    _, handed, returned = _run(strategy, monkeypatch, num_jobs=4)
+    assert handed == [(0, 0), (1, 1), (2, 1), (3, 1)]
+    assert returned == [1, 2, 3, 0]
+
+
+def test_no_fold_is_handed_over_after_one_failed(monkeypatch):
+    strategy = _strategy(num_cpus=8, num_folds_parallel=2)
+    handed = []
+
+    def fit(*, task_id, **kwargs):
+        handed.append(task_id)
+        return f"ref{task_id}"
+
+    def process(finished, unfinished, fold_ctx):
+        raise MemoryError
+
+    monkeypatch.setattr(strategy, "ray", _Ray())
+    monkeypatch.setattr(strategy, "_fit", fit)
+    monkeypatch.setattr(strategy, "_process_fold_results", process)
+    for fold in range(8):
+        strategy.schedule_fold_model_fit({"fold": fold})
+    with pytest.raises(MemoryError):
+        strategy._run_parallel(None, None, None, None, None, None, None)
+    assert handed == [0, 1]
+
+
+_SLOW_MODEL = '''
+import os
+import time
+import uuid
+
+from sklearn.dummy import DummyRegressor
+
+from autogluon.core.models import AbstractModel
+
+
+class SlowModel(AbstractModel):
+    """A model whose fit takes a second and writes when it ran into the folder of its hyperparameters."""
+
+    def _fit(self, X, y, **kwargs):
+        start = time.time()
+        time.sleep(1.0)
+        self.model = DummyRegressor().fit(X, y)
+        with open(os.path.join(self.params["log_dir"], uuid.uuid4().hex), "w") as file:
+            file.write(f"{start} {time.time()}")
+
+    def _get_default_resources(self):
+        return 1, 0
+
+    def get_minimum_resources(self, **kwargs):
+        return {"num_cpus": 1, "num_gpus": 0}
+'''
+
+
+def test_a_bag_on_a_ray_with_more_cpus_fits_the_planned_folds_at_a_time(tmp_path, monkeypatch):
+    """A Ray that was started with every CPU of the machine, as a user's own `ray.init()` does, has room for all
+    four folds of a bag that was given 2 CPUs. The bag still fits two at a time."""
+    ray = pytest.importorskip("ray")
+    if ray.is_initialized():
+        ray.shutdown()
+    # the fold workers import the model's class and pickle the fitted model, so it is in a module they can import
+    module_dir = tmp_path / "module"
+    module_dir.mkdir()
+    (module_dir / "slow_fold_model.py").write_text(_SLOW_MODEL)
+    monkeypatch.syspath_prepend(str(module_dir))
+    monkeypatch.setenv("PYTHONPATH", os.pathsep.join(filter(None, [str(module_dir), os.environ.get("PYTHONPATH")])))
+    slow_fold_model = importlib.import_module("slow_fold_model")
+    log_dir = tmp_path / "fits"
+    log_dir.mkdir()
+    rng = np.random.default_rng(0)
+    X = pd.DataFrame(rng.normal(size=(80, 3)), columns=list("abc"))
+    y = pd.Series(rng.normal(size=80))
+    try:
+        ray.init(num_cpus=8, log_to_driver=False, logging_level="ERROR")
+        bag = BaggedEnsembleModel(
+            slow_fold_model.SlowModel(
+                path=str(tmp_path / "child"), name="slow", hyperparameters={"log_dir": str(log_dir)}
+            ),
+            path=str(tmp_path / "bag"),
+            name="slow_BAG",
+            hyperparameters={"fold_fitting_strategy": "parallel_local", "num_folds_parallel": 2},
+        )
+        bag.fit(X=X, y=y, k_fold=4, num_cpus=2, num_gpus=0)
+    finally:
+        ray.shutdown()
+        sys.modules.pop("slow_fold_model", None)
+    spans = sorted(tuple(map(float, file.read_text().split())) for file in log_dir.iterdir())
+    assert len(spans) == 4
+    most = max(sum(start <= at < end for start, end in spans) for at, _ in spans)
+    assert most == 2
