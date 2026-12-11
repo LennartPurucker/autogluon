@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import gc
 import logging
+import math
 import os
 import re
 import time
@@ -95,25 +96,12 @@ _OBJECTIVES_THAT_RENEW_LEAVES = frozenset(
 # The function gets the scores as doubles and works on copies of them (the probabilities, the gradient,
 # the hessian and what they are made from), next to the soft labels as doubles.
 _ROW_BYTES_PER_TREE_PYTHON_OBJECTIVE = 48
-# What a fit holds for its model. The booster that trains keeps every tree with room for `num_leaves`
-# leaves, 93 to 112 bytes each, however many leaves the tree has. At its end `lgb.train` writes the trees up
-# to the best iteration as text and reads them back, next to that booster and the data: the text is about
-# 100 bytes per leaf a tree has, and the conversion holds several copies of it. Measured for fits that keep
-# 2,000 to 10,000 trees of 2 to 255 leaves: 475 to 540 bytes per leaf and 2.4 kB per tree above a fit of few
-# trees; with LightGBM alone 246 per leaf and 10.5 kB per tree above the booster.
-_MODEL_BYTES_PER_LEAF_SET = 100
-_MODEL_BYTES_PER_LEAF = 500
-_MODEL_BYTES_PER_TREE = 3_000
-# A booster that is kept next to the one above: a level of a fit for quantiles that is not the one being
-# trained, and the first booster of a `dart_retrain`. While the others train it is a pickle (the text). The
-# most is held when the model is saved after the fit, which a fold of a bag does with its data still held:
-# every booster is loaded then, with the leaves its trees have (117 to 133 bytes per leaf measured), next
-# to its text for the pickle. Measured for fits of 9 to 99 levels that were saved: 230 bytes per leaf and
-# 1.2 kB per tree.
-_MODEL_BYTES_PER_LEAF_KEPT = 260
-_MODEL_BYTES_PER_TREE_KEPT = 1_500
-# The rounds counted for the model: a fit of more rounds is expected to stop early.
-_MODEL_ROUNDS_COUNTED = DEFAULT_NUM_BOOST_ROUND
+# What a fit for quantiles holds when it predicts the rows next to it after the training, as a fold of a bag
+# does for its validation rows before it is scored: the predictions of every level as arrays, the frame
+# and the array made of them, and the copies the pinball loss works on. Measured in the fold workers of
+# bags of 9 to 99 levels: 39 to 40 bytes per validation row and level above what is held when the
+# prediction starts.
+_ROW_BYTES_PER_LEVEL_PREDICTED = 40
 # The levels counted for a quantile problem where the caller of the estimate does not say how many there are.
 _QUANTILE_LEVELS_UNKNOWN = 9
 # What LightGBM keeps per cell for the linear models of `linear_tree`: the value as a float.
@@ -368,8 +356,13 @@ def _is_number(value: object) -> bool:
 
 
 def _is_count(value: object) -> bool:
-    """A number that can be read as a count: not NaN and not infinite."""
-    return _is_number(value) and bool(np.isfinite(value))
+    """A number that can be read as a count: not NaN, not infinite and no int above what a float holds."""
+    if not _is_number(value):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
 
 
 def _probe_values(X: DataFrame, kept: list[int], category: list[int], levels: dict | None = None) -> np.ndarray:
@@ -679,8 +672,10 @@ class LGBModel(AbstractModel):
     @staticmethod
     def _min_data_in_leaf(hyperparameters: dict) -> int:
         """The rows LightGBM asks a leaf to have, with the aliases of the parameter and its default of 20;
-        a value that is no count is read as 1, which gives a tree the most leaves."""
-        names = ("min_data_in_leaf", "min_data_per_leaf", "min_data", "min_child_samples", "min_samples_leaf")
+        a value that is no count is read as 1, which gives a tree the most leaves. Of several names that
+        are set LightGBM reads the parameter itself, else the alias with the shortest name, else the first
+        of them in the alphabet."""
+        names = ("min_data_in_leaf", "min_data", "min_samples_leaf", "min_child_samples", "min_data_per_leaf")
         given = [hyperparameters[name] for name in names if name in hyperparameters]
         if not given:
             return 20
@@ -694,26 +689,6 @@ class LGBModel(AbstractModel):
             return hyperparameters["num_leaves"]
         names = ("num_leaf", "max_leaves", "max_leaf", "max_leaf_nodes")
         return max([hyperparameters[name] for name in names if _is_count(hyperparameters.get(name))] + [31])
-
-    @staticmethod
-    def _num_boost_round(hyperparameters: dict) -> int:
-        """The rounds a fit can train: `num_boost_round` or one of the names LightGBM reads in place of
-        it, the largest where several are set, and the default of a fit where none is a count."""
-        names = (
-            "num_boost_round",
-            "num_iterations",
-            "num_iteration",
-            "n_iter",
-            "num_tree",
-            "num_trees",
-            "num_round",
-            "num_rounds",
-            "nrounds",
-            "n_estimators",
-            "max_iter",
-        )
-        given = [hyperparameters[name] for name in names if _is_count(hyperparameters.get(name))]
-        return max(int(max(given)), 0) if given else DEFAULT_NUM_BOOST_ROUND
 
     @staticmethod
     def _bin_parameters(hyperparameters: dict | None) -> dict:
@@ -849,22 +824,23 @@ class LGBModel(AbstractModel):
         is a fit that is not for quantiles) and a fit with an objective in `_OBJECTIVES_THAT_RENEW_LEAVES`
         hold `_ROW_BYTES_LEAF_RENEWAL` more per row, and `_LEAF_RENEWAL_BYTES_PER_THREAD_AND_ROW` per row of
         the fit and thread, up to `_LEAF_RENEWAL_BYTES_PER_THREAD_MAX` per thread, for as many threads as a
-        tree has leaves at the most (`_num_threads` with ``num_cpus``).
+        tree has leaves at the most (`_num_threads` with ``num_cpus``). A fit for quantiles also holds
+        `_ROW_BYTES_PER_LEVEL_PREDICTED` per level and row next to the fit when it predicts these rows
+        after the training (half of ``num_samples`` without ``num_samples_val``).
 
         An objective that is computed in Python (``soft_labels``, which the estimate of an initialized
         model passes for a softclass problem, or a function as `objective`) holds
         `_ROW_BYTES_PER_TREE_PYTHON_OBJECTIVE` more per row of the fit and tree. A softclass problem has
         a tree per class in every iteration, also with two classes.
 
-        The model counts with what the end of `lgb.train` and the save of the model after the fit hold
-        for it, for the rounds of the fit up to
-        `_MODEL_ROUNDS_COUNTED` (`_num_boost_round`): the booster that trained, with
-        `_MODEL_BYTES_PER_LEAF_SET` per leaf a tree may have (`num_leaves`), and its text, with
-        `_MODEL_BYTES_PER_TREE` per tree and `_MODEL_BYTES_PER_LEAF` per leaf, where a tree has no more
-        leaves than the rows of the fit give it (`min_data_in_leaf` rows per leaf). A fit for quantiles
-        keeps one booster per level, and the levels after the first count `_MODEL_BYTES_PER_TREE_KEPT` per
-        tree and `_MODEL_BYTES_PER_LEAF_KEPT` per leaf, as does the first booster of a `dart_retrain`. A
-        fit that keeps more than `_MODEL_ROUNDS_COUNTED` rounds holds more than is counted.
+        The model counts 100 bytes per leaf a tree may have (`num_leaves`, or the largest of its aliases,
+        `_num_leaves`) for at most 5,000 rounds, as before. A fit for quantiles keeps one booster per level,
+        and a level after the first counts the same per leaf a tree can have with the rows of the fit
+        (`min_data_in_leaf` rows per leaf). A fit that keeps thousands of rounds holds more for its model
+        than is counted: at its end `lgb.train` writes the trees as text and reads them back, next to the
+        booster that trained (about 500 bytes per leaf and 3 kB per tree were measured), and the model is
+        saved with the data of the fit still held. While a fit with validation data trains, the early
+        stopping callback ends it once the model has grown to two thirds of the memory that is free.
         """
         if hyperparameters is None:
             hyperparameters = {}
@@ -879,7 +855,7 @@ class LGBModel(AbstractModel):
         num_leaves = cls._num_leaves(hyperparameters)
         objective = hyperparameters.get("objective")  # a search space is neither a name nor a function
         objective_name = objective.rstrip().lower() if isinstance(objective, str) else None
-        if num_quantile_levels or objective_name in _OBJECTIVES_THAT_RENEW_LEAVES:
+        if num_quantile_levels > 0 or objective_name in _OBJECTIVES_THAT_RENEW_LEAVES:
             threads = cls._num_threads(hyperparameters, num_cpus)
             if _is_count(num_leaves):
                 threads = min(threads, max(int(num_leaves), 1))
@@ -903,6 +879,11 @@ class LGBModel(AbstractModel):
             construction_mem_usage + row_mem_usage,
             training_mem_usage + row_mem_usage + row_mem_usage_per_tree * n_trees_per_estimator,
         )
+        if num_quantile_levels > 0:
+            # after the training: the predictions of the rows next to the fit, which are among `num_samples`
+            # and no more than the others where the caller does not have them
+            rows_predicted = num_samples_val if num_samples_val else num_samples // 2
+            data_mem_usage_bytes += num_quantile_levels * rows_predicted * _ROW_BYTES_PER_LEVEL_PREDICTED
 
         max_bins = hyperparameters.get("max_bins", 255)
         # Memory usage of histogram based on https://github.com/microsoft/LightGBM/issues/562#issuecomment-304524592
@@ -920,19 +901,12 @@ class LGBModel(AbstractModel):
         mem_size_estimators = (
             n_estimators_min * mem_size_per_estimator
         )  # memory estimate after fitting up to 5000 estimators
-        if _is_count(num_leaves):
-            leaves_set = max(int(num_leaves), 1)
-            leaves = leaves_set
+        if num_quantile_levels > 1 and _is_count(num_leaves):
+            # a booster per level; the first counts as the booster of another fit does
+            leaves = max(int(num_leaves), 1)
             if num_samples:
                 leaves = min(leaves, max(num_samples // cls._min_data_in_leaf(hyperparameters), 1))
-            trees = min(cls._num_boost_round(hyperparameters), _MODEL_ROUNDS_COUNTED) * n_trees_per_estimator
-            # the booster that trained, and its text while `lgb.train` writes it and reads it back
-            trained = trees * leaves_set * _MODEL_BYTES_PER_LEAF_SET
-            converted = trees * (_MODEL_BYTES_PER_TREE + leaves * _MODEL_BYTES_PER_LEAF)
-            mem_size_estimators = max(mem_size_estimators, trained + converted)
-            # the boosters kept next to it: the other levels of a fit for quantiles, the first of a retrain
-            kept = max(num_quantile_levels - 1, 0) + bool(hyperparameters.get("dart_retrain"))
-            mem_size_estimators += kept * trees * (_MODEL_BYTES_PER_TREE_KEPT + leaves * _MODEL_BYTES_PER_LEAF_KEPT)
+            mem_size_estimators += (num_quantile_levels - 1) * n_estimators_min * n_trees_per_estimator * leaves * 100
 
         # Fixed overhead of a LightGBM fit (library init, threading buffers): measured
         # ~25-40 MB regardless of data size; without it small fits are underestimated 3-10x.
