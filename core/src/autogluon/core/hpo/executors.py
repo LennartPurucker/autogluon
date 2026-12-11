@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any, Callable, Dict, Optional, Tuple, Union
 import pandas as pd
 
 from autogluon.common import space
+from autogluon.common.utils.distribute_utils import DistributedContext
 from autogluon.common.utils.resource_utils import ResourceManager
 
 from ..scheduler.scheduler_factory import scheduler_factory
@@ -35,7 +36,9 @@ class HpoExecutor(ABC):
         self._time_limit = None
         # The trials the memory holds at a time, where the resources of a trial were derived here from the
         # estimate of the model. The CPUs of a trial are whole, so they alone hold more trials than that
-        # where they do not divide (6 CPUs and memory for 4 trials: 1 CPU per trial, 6 trials).
+        # where they do not divide (6 CPUs and memory for 4 trials: 1 CPU per trial, 6 trials). None where
+        # the user gave the resources of a trial or of a fold, and on a cluster, where the memory read here
+        # is the one of this node.
         self.max_trials_in_parallel_with_mem: Optional[int] = None
 
     @property
@@ -105,7 +108,6 @@ class HpoExecutor(ABC):
             Any additional parameters being passed to `AbstractModel.hyperparameter_tune()`
             This function will pass these parameters to initialized model to get estimation of memory usage
         """
-        self.max_trials_in_parallel_with_mem = None
         minimum_model_resources = initialized_model.get_minimum_resources(is_gpu_available=(num_gpus > 0))
         minimum_model_num_cpus = minimum_model_resources.get("num_cpus", 1)
         minimum_model_num_gpus = minimum_model_resources.get("num_gpus", 0)
@@ -239,6 +241,8 @@ class HpoExecutor(ABC):
 
                 cpu_per_trial = user_specified_fold_num_cpus * num_folds_in_parallel
                 gpu_per_trial = user_specified_fold_num_gpus * num_folds_in_parallel
+                # the trials the memory holds were counted for a trial that fits all of its folds at a time
+                self.max_trials_in_parallel_with_mem = None
 
                 # Custom backend should set its total resource to be resources_per_trial
                 self.hyperparameter_tune_kwargs["resources_per_trial"] = {
@@ -296,7 +300,9 @@ class HpoExecutor(ABC):
             num_jobs_in_parallel = min(num_jobs_in_parallel, max_models)
         system_num_cpu = ResourceManager.get_cpu_count()
         system_num_gpu = ResourceManager.get_gpu_count()
-        if num_jobs_in_parallel_with_mem != math.inf:
+        # counted again with every plan: the resources of a trial that are kept from an earlier call keep it
+        self.max_trials_in_parallel_with_mem = None
+        if num_jobs_in_parallel_with_mem != math.inf and not DistributedContext.is_distributed_mode():
             jobs_per_trial = k_fold if model_base != initialized_model else 1  # a bagged model fits its folds
             self.max_trials_in_parallel_with_mem = max(1, int(num_jobs_in_parallel_with_mem // jobs_per_trial))
         if model_base != initialized_model:

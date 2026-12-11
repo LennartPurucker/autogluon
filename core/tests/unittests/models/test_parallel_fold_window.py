@@ -321,10 +321,10 @@ def test_a_bag_on_a_ray_with_more_cpus_fits_the_planned_folds_at_a_time(tmp_path
     """A Ray that was started with every CPU of the machine, as a user's own `ray.init()` does, has room for all
     four folds of a bag that was given 2 CPUs. The bag still fits two at a time."""
     ray = pytest.importorskip("ray")
-    monkeypatch.delenv("RAY_ADDRESS", raising=False)
     if ray.is_initialized():
         # The test needs a Ray with more CPUs than the bag has and with workers that can import the model, so
-        # it shuts down one that an earlier test left running and starts its own.
+        # it shuts down one that an earlier test left running and starts its own (`address="local"`: not a
+        # cluster that `RAY_ADDRESS` or a head node on this machine points at).
         ray.shutdown()
     # the fold workers import the model's class and pickle the fitted model, so it is in a module they can import
     module_dir = tmp_path / "module"
@@ -339,7 +339,7 @@ def test_a_bag_on_a_ray_with_more_cpus_fits_the_planned_folds_at_a_time(tmp_path
     X = pd.DataFrame(rng.normal(size=(80, 3)), columns=list("abc"))
     y = pd.Series(rng.normal(size=80))
     try:
-        ray.init(num_cpus=8, log_to_driver=False, logging_level="ERROR")
+        ray.init(address="local", num_cpus=8, log_to_driver=False, logging_level="ERROR")
         bag = BaggedEnsembleModel(
             slow_fold_model.SlowModel(
                 path=str(tmp_path / "child"), name="slow", hyperparameters={"log_dir": str(log_dir)}
