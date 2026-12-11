@@ -517,19 +517,22 @@ def test_a_frame_next_to_the_fit_is_read_by_its_own_values():
     }
     # a second dataset of as many rows on top of the bins is more than the dataset of the fit with its sample
     assert held["bins"] + not_zero["peak"] > held["bins"] + like_the_fit["peak"] > held["peak"]
-    # two frames: LightGBM builds their datasets one after the other, the second on top of the bins of the first
-    two = LGBModel._cell_terms(held, frames=0, val_share=2, held_next=[not_zero, like_the_fit])
-    assert two["training_mem_usage"] == held["bins"] + not_zero["bins"] + like_the_fit["bins"]
-    assert two["construction_mem_usage"] == held["bins"] + max(
-        not_zero["peak"], not_zero["bins"] + like_the_fit["peak"]
-    )
-    other_order = LGBModel._cell_terms(held, frames=0, val_share=2, held_next=[like_the_fit, not_zero])
-    assert other_order["construction_mem_usage"] == held["bins"] + like_the_fit["bins"] + not_zero["peak"]
+    # two frames: LightGBM builds their datasets one after the other, the second on top of the bins of the
+    # first, and the test data of learning curves before the validation data: the order that holds the most
+    for order in [[not_zero, like_the_fit], [like_the_fit, not_zero]]:
+        two = LGBModel._cell_terms(held, frames=0, val_share=2, held_next=order)
+        assert two["training_mem_usage"] == held["bins"] + not_zero["bins"] + like_the_fit["bins"]
+        assert two["construction_mem_usage"] == held["bins"] + like_the_fit["bins"] + not_zero["peak"]
     made_up = {"peak": 10, "bins": 4, "raw": 1, "pandas": 7, "dense": 3, "pandas_held": 2}
     first, second = {"peak": 50, "bins": 6, "raw": 2}, {"peak": 45, "bins": 1, "raw": 1}
-    assert LGBModel._cell_terms(made_up, frames=100, val_share=2, held_next=[first, second]) == {
-        "construction_mem_usage": 100 + (4 + 1) + max(50, (6 + 2) + 45),
-        "training_mem_usage": 100 + (4 + 1) + (6 + 2) + (1 + 1),
+    for order in [[first, second], [second, first]]:
+        assert LGBModel._cell_terms(made_up, frames=100, val_share=2, held_next=order) == {
+            "construction_mem_usage": 100 + (4 + 1) + max((1 + 1) + 50, (6 + 2) + 45),
+            "training_mem_usage": 100 + (4 + 1) + (6 + 2) + (1 + 1),
+        }
+    assert LGBModel._cell_terms(made_up, frames=100, val_share=0, held_next=[]) == {
+        "construction_mem_usage": 100 + 10,
+        "training_mem_usage": 100 + (4 + 1),
     }
 
     def static(**frames: object) -> int:
@@ -1430,7 +1433,7 @@ def test_a_fit_that_renews_its_leaves_holds_more_per_row_and_thread(tmp_path, mo
     assert lgb_model._OBJECTIVES_THAT_RENEW_LEAVES >= {"quantile", "l1", "regression_l1", "mae", "mape"}
     for objective in ["l1", "regression_l1", "mae", "mape", "quantile"]:
         assert more(num_cpus=4, hyperparameters={"objective": objective}) == rows + 4 * per_thread, objective
-    for objective in ["regression", "l2", "huber", None]:
+    for objective in ["regression", "l2", "huber", None, ["l1"], lambda preds, train_data: None]:
         assert more(num_cpus=4, hyperparameters={"objective": objective}) == 0, objective
 
     X = pd.DataFrame((np.arange(fit * 2).reshape(fit, 2) % 3 + 1).astype("uint8"), columns=["a", "b"])

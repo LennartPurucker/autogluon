@@ -293,13 +293,14 @@ def _dataset_construction(
     cells = rows * len(kept)
     bytes_per_bin = 1 if max_bin <= 255 else 2 if max_bin <= 65_535 else 4
     names = [X.columns[position] for position in kept]
+    is_category = set(category)
     if stored_sparse is None:
         values = _probe_values(X, kept, category)
         value, share = _most_frequent_values(values)
         is_sparse = share >= _SPARSE_BIN_MODE_SHARE
         stored = np.where(is_sparse, 1 - share, 0.0)
         sparse_columns = {
-            names[place]: (float(value[place]), X.dtypes.iloc[kept[place]] if place in category else None)
+            names[place]: (float(value[place]), X.dtypes.iloc[kept[place]] if place in is_category else None)
             for place in np.flatnonzero(is_sparse)
         }
         sample = min(rows, bin_sample_rows) * len(kept) * _nonzero_share(values, not_zero)
@@ -315,7 +316,7 @@ def _dataset_construction(
         values = _probe_values(X, kept, category, levels_of_the_fit)
         stored = _share_stored_sparse(values, [entry if entry is None else entry[0] for entry in not_stored])
         for place, entry in enumerate(not_stored):
-            if entry is not None and (entry[1] is None) != (place not in category):
+            if entry is not None and (entry[1] is None) != (place not in is_category):
                 stored[place] = 1.0  # a category in one of the two frames only
         sparse_columns = {}
         sample = 0
@@ -600,10 +601,11 @@ class LGBModel(AbstractModel):
         """What the fit holds for its cells at its two peaks, from :func:`dataset_construction_bytes` of
         the data of the fit and the copies of the frames (`frames`). LightGBM builds the dataset of the
         fit first and then the ones next to it one after the other, with the binned data of the fit and
-        of the ones before held. A dataset next to the fit has the bins of the fit, so no sample of its
-        rows is taken. `held_next` is what the frames next to the fit hold, in the order LightGBM builds
-        their datasets (:func:`dataset_construction_bytes` with `stored_sparse`); where only their rows
-        are known, they count as rows like those of the fit, with their share of its rows."""
+        of the ones before held: the most is held while the last one is built, and the order that holds
+        the most is counted. A dataset next to the fit has the bins of the fit, so no sample of its rows
+        is taken. `held_next` is what the frames next to the fit hold (:func:`dataset_construction_bytes`
+        with `stored_sparse`); where only their rows are known, they count as rows like those of the fit,
+        with their share of its rows."""
         binned = held["bins"] + held["raw"]
         if held_next is None:
             next_to_the_fit = val_share * max(
@@ -611,10 +613,10 @@ class LGBModel(AbstractModel):
             )
             binned_next = val_share * binned
         else:
-            next_to_the_fit = binned_next = 0
-            for frame in held_next:
-                next_to_the_fit = max(next_to_the_fit, binned_next + frame["peak"])
-                binned_next += frame["bins"] + frame["raw"]
+            binned_next = sum(frame["bins"] + frame["raw"] for frame in held_next)
+            next_to_the_fit = max(
+                (binned_next - frame["bins"] - frame["raw"] + frame["peak"] for frame in held_next), default=0
+            )
         return {
             "construction_mem_usage": frames + max(held["peak"], binned + next_to_the_fit),
             "training_mem_usage": frames + binned + binned_next,
@@ -767,7 +769,8 @@ class LGBModel(AbstractModel):
         n_trees_per_estimator = num_classes if num_classes > 2 else 1
         row_mem_usage = (num_samples + num_samples_val) * _ROW_BYTES
         num_leaves = hyperparameters.get("num_leaves", 31)
-        if num_quantile_levels or hyperparameters.get("objective") in _OBJECTIVES_THAT_RENEW_LEAVES:
+        objective = hyperparameters.get("objective")  # a function or a search space is no name
+        if num_quantile_levels or (isinstance(objective, str) and objective in _OBJECTIVES_THAT_RENEW_LEAVES):
             threads = cls._num_threads(hyperparameters, num_cpus)
             if _is_number(num_leaves):
                 threads = min(threads, max(int(num_leaves), 1))
