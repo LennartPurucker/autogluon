@@ -3011,6 +3011,15 @@ class AbstractModel(ModelBase, Tunable):
         y,
         feature_generator: AbstractFeatureGenerator,
     ) -> FeatureMetadata:
+        return self._sample_after_preprocessing_cheap(X=X, y=y, feature_generator=feature_generator)[1]
+
+    def _sample_after_preprocessing_cheap(
+        self,
+        X: pd.DataFrame,
+        y,
+        feature_generator: AbstractFeatureGenerator,
+    ) -> tuple[pd.DataFrame, FeatureMetadata]:
+        """Fits `feature_generator` on up to 1,000 rows of `X`: what it makes of them, and its feature metadata."""
         sample_size = 1000
         from autogluon.core.utils.utils import generate_train_test_split
 
@@ -3025,14 +3034,34 @@ class AbstractModel(ModelBase, Tunable):
             X_sample = X
             y_sample = y
 
-        _ = feature_generator.fit_transform(
+        X_sample = feature_generator.fit_transform(
             X=X_sample,
             y=y_sample,
             feature_metadata_in=self._feature_metadata,
             problem_type=self.problem_type,
         )
-        new_feature_metadata = feature_generator.feature_metadata
-        return new_feature_metadata
+        return X_sample, feature_generator.feature_metadata
+
+    @staticmethod
+    def _samples_next_to_the_fit(
+        frames: list[pd.DataFrame], feature_generator: AbstractFeatureGenerator, sample_size: int = 1000
+    ) -> list[tuple[pd.DataFrame, int]] | None:
+        """What `feature_generator`, fitted on a sample of the data of a fit, makes of up to `sample_size`
+        rows of each frame next to the fit, with the rows of the frame. None where it cannot transform
+        one of them (a frame that is not a pandas frame among them): a generator that was fitted on a
+        sample of the rows says nothing about the fit then."""
+        samples = []
+        for frame in frames:
+            try:
+                sample = frame
+                if len(frame) > sample_size:
+                    rows = np.sort(np.random.default_rng(0).choice(len(frame), sample_size, replace=False))
+                    sample = frame.iloc[rows]
+                samples.append((feature_generator.transform(sample), len(frame)))
+            except Exception as error:
+                logger.log(15, f"No sample of a frame next to the fit for the memory estimate: {error!r}")
+                return None
+        return samples
 
     def estimate_memory_usage(self, X: pd.DataFrame, **kwargs) -> int:
         """
@@ -3053,18 +3082,29 @@ class AbstractModel(ModelBase, Tunable):
         if feature_generator is not None:
             if self.can_estimate_memory_usage_static_lite():
                 # TODO: Can be faster if can calculate new_feature_metadata w/o fitting feature generator
-                new_feature_metadata = self._estimate_dtypes_after_preprocessing_cheap(
+                X_sample, new_feature_metadata = self._sample_after_preprocessing_cheap(
                     X=X,
                     y=kwargs["y"],
                     feature_generator=feature_generator,
                 )
                 hyperparameters = self._get_model_params()
+                static_kwargs = self._estimate_memory_usage_static_kwargs()
+                next_to_the_fit = [kwargs[k] for k in ("X_val", "X_test") if kwargs.get(k) is not None]
                 memory_usage_estimate = self.estimate_memory_usage_static_lite(
                     num_samples=len(X),
                     num_features=len(new_feature_metadata.get_features()),
                     hyperparameters=hyperparameters,
                     problem_type=self.problem_type,
                     num_classes=self.num_classes,
+                    # what the generator makes of a sample, and the dtypes it is given, for an estimate that
+                    # reads the dtypes and the values the model will see
+                    X_sample=X_sample,
+                    dtypes_before=X.dtypes,
+                    # the rows of the frames a fit holds next to its data, which the generator transforms too,
+                    # and what it makes of a sample of each of them
+                    num_samples_val=sum(len(frame) for frame in next_to_the_fit),
+                    X_sample_next=self._samples_next_to_the_fit(next_to_the_fit, feature_generator),
+                    **{name: kwargs.get(name, value) for name, value in static_kwargs.items()},
                 )
                 self._memory_usage_estimate = memory_usage_estimate
                 return memory_usage_estimate
@@ -3486,8 +3526,14 @@ class AbstractModel(ModelBase, Tunable):
             problem_type=self.problem_type,
             num_classes=self.num_classes,
             hyperparameters=self._get_model_params(),
-            **kwargs,
+            **{**self._estimate_memory_usage_static_kwargs(), **kwargs},
         )
+
+    def _estimate_memory_usage_static_kwargs(self) -> dict:
+        """What an initialized model knows beyond its hyperparameters that its static estimates read, as
+        keyword arguments for them. A static estimate that is called without them assumes the worse case.
+        A keyword of the same name that the caller of `estimate_memory_usage` passes comes first."""
+        return {}
 
     @classmethod
     def _estimate_memory_usage_static(

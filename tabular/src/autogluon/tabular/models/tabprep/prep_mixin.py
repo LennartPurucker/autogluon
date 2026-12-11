@@ -77,6 +77,8 @@ class ModelAgnosticPrepMixin:
     def _estimate_memory_usage(self, X: pd.DataFrame, **kwargs) -> int:
         hyperparameters = self._get_model_params()
         n_numeric, n_categorical, n_binary = self._estimate_dtypes_after_preprocessing(X=X, **kwargs)
+        # what the model knows beyond its hyperparameters; a keyword of the caller comes first
+        kwargs = {**self._estimate_memory_usage_static_kwargs(), **kwargs}
 
         if hasattr(self, "_estimate_memory_usage_static_lite"):
             return self._estimate_memory_usage_static_lite(
