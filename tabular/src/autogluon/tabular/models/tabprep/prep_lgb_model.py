@@ -16,7 +16,8 @@ class PrepLGBModel(ModelAgnosticPrepMixin, LGBModel):
 
     @classmethod
     def _estimate_memory_usage_static_lite(cls, **kwargs) -> int:
-        # the factor below was set for the estimate from the shape of the frame
+        # the factor below was set for the estimate from the shape of the frame, in which the frames next
+        # to the fit count by their rows
         for key in ("X_sample", "X_sample_next", "dtypes_before", "metric_in_python"):
             kwargs.pop(key, None)
         memory_usage = super()._estimate_memory_usage_static_lite(**kwargs)

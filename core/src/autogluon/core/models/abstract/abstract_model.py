@@ -3048,13 +3048,15 @@ class AbstractModel(ModelBase, Tunable):
     ) -> list[tuple[pd.DataFrame, int]] | None:
         """What `feature_generator`, fitted on a sample of the data of a fit, makes of up to `sample_size`
         rows of each frame next to the fit, with the rows of the frame. None where it cannot transform
-        one of them: a generator that was fitted on a sample of the rows says nothing about the fit then."""
+        one of them (a frame that is not a pandas frame among them): a generator that was fitted on a
+        sample of the rows says nothing about the fit then."""
         samples = []
         for frame in frames:
-            sample = frame
-            if len(frame) > sample_size:
-                sample = frame.iloc[np.sort(np.random.default_rng(0).choice(len(frame), sample_size, replace=False))]
             try:
+                sample = frame
+                if len(frame) > sample_size:
+                    rows = np.sort(np.random.default_rng(0).choice(len(frame), sample_size, replace=False))
+                    sample = frame.iloc[rows]
                 samples.append((feature_generator.transform(sample), len(frame)))
             except Exception as error:
                 logger.log(15, f"No sample of a frame next to the fit for the memory estimate: {error!r}")

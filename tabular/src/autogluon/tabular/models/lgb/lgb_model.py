@@ -14,6 +14,7 @@ from pandas import DataFrame, Series
 
 from autogluon.common.features.types import R_BOOL, R_CATEGORY, R_FLOAT, R_INT
 from autogluon.common.utils.pandas_utils import get_approximate_df_mem_usage
+from autogluon.common.utils.resource_utils import ResourceManager
 from autogluon.common.utils.try_import import try_import_lightgbm
 from autogluon.core.constants import BINARY, MULTICLASS, QUANTILE, REGRESSION, SOFTCLASS
 from autogluon.core.models import AbstractModel
@@ -41,10 +42,11 @@ _NONZERO_PROBE_ROWS = 1_000
 _BIN_SAMPLE_BYTES_PER_VALUE = (8 + 4) * 1.5
 # LightGBM stores a feature sparse where 70% of the values it samples fall into one bin: the rows with
 # another value and their bins, and not a bin per row. The share is read from `_NONZERO_PROBE_ROWS` rows
-# here, so a column counts as stored sparse from 65% on. Measured per stored value: 16 to 18 bytes (the
-# rows and bins as they are collected, which LightGBM keeps, and the rows and bins it trains on).
+# here, so a column counts as stored sparse from 65% on. A stored value holds the rows and bins LightGBM
+# trains on and the rows and bins as they are collected, in a buffer per thread, which LightGBM keeps.
+# Measured per stored value: 12 bytes with one thread, 17 with 12, 21 with 48 and 23 with 96.
 _SPARSE_BIN_MODE_SHARE = 0.65
-_SPARSE_BIN_BYTES_PER_VALUE = 20
+_SPARSE_BIN_BYTES_PER_VALUE = 24
 # What pandas holds per cell of a category column while LightGBM turns the frame into an array, next to the
 # codes of the column: with a missing value the codes become float64 with NaN in its place (`replace`), in
 # a copy, and are written back into the frame. Measured: 24 bytes and the codes at the peak, 8 bytes once
@@ -74,14 +76,19 @@ _ROW_BYTES_PER_TREE_PYTHON_METRIC = 44
 # What a row holds per tree where the metric is computed on it in Python: a validation row, or any row
 # with learning curves (61 measured, see above).
 _ROW_BYTES_PER_TREE_PYTHON_METRIC_ROW = 64
-# What a fit for quantiles holds per row beyond a regression fit. It trains one booster per level on the same
-# datasets, and what one booster frees is not all free for the next one. Measured on 2 million rows with 1
-# to 39 levels: 8 to 68 bytes per row, and 28 to 68 with sample weights (1 to 19 levels).
-_ROW_BYTES_QUANTILE = 32
-_ROW_BYTES_PER_QUANTILE_LEVEL = 4
-# The levels that count for it: with more of them a fit held little more (1.7 bytes per row and level from
-# 19 to 39 levels, 0.4 from 39 to 99).
-_QUANTILE_LEVELS_COUNTED = 32
+# What a fit holds beyond another one where LightGBM renews the output of the leaves of each tree from the
+# residuals of their rows: a fit for quantiles, and the objectives below. Every thread copies the residuals
+# of the rows of its leaves into a buffer (8 to 12 bytes per row), and glibc keeps what a thread freed for
+# its next buffer, up to twice the largest one and no more than 64 MiB. Measured with LightGBM alone above
+# a regression fit, at the peak of 300 trees per level: 75 bytes per row with 8 threads, 121 with 16 and
+# 281 with 32 on 1 to 2 million rows, 47 with 8 threads on 8 million rows (47 MB per thread), and nothing
+# with one thread. Only as many threads as a tree has leaves renew one.
+_ROW_BYTES_LEAF_RENEWAL = 32
+_LEAF_RENEWAL_BYTES_PER_THREAD_AND_ROW = 16
+_LEAF_RENEWAL_BYTES_PER_THREAD_MAX = 64 * 2**20
+_OBJECTIVES_THAT_RENEW_LEAVES = frozenset(
+    {"quantile", "regression_l1", "l1", "mean_absolute_error", "mae", "mape", "mean_absolute_percentage_error"}
+)
 # The levels counted for a quantile problem where the caller of the estimate does not say how many there are.
 _QUANTILE_LEVELS_UNKNOWN = 9
 # What LightGBM keeps per cell for the linear models of `linear_tree`: the value as a float.
@@ -198,7 +205,37 @@ def dataset_construction_bytes(
     value that is not stored (:func:`columns_stored_sparse` of the data of the fit). No sample is taken, a
     column is stored sparse where it is in the data of the fit, and it holds its cells with another value
     than that one: a frame that is not zero where the data of the fit mostly is holds many times its bins.
+    A category column is read with the levels of the data of the fit, as LightGBM sets them, and a column
+    that is a category in one of the two frames only counts every cell.
+
+    Not counted for a column LightGBM stores sparse:
+
+    - A category column without a frequent level whose rare levels LightGBM puts into one bin (a level with
+      fewer than 3 of the rows it samples): it is stored sparse where these rows are 70%, and counts as a
+      bin per row here. Measured on 10 million rows of two such columns: LightGBM alone held 1.28 times
+      these bytes, a fit 0.53 to 0.58 of its estimate.
+    - The bins LightGBM builds over all sparse columns of a row when the training starts (1.0 to 1.7 bytes
+      per cell at 28% stored values). The array is freed by then, so ``peak`` stays the larger.
+
+    Counted and not held: LightGBM bundles columns that are never set in the same row (a one-hot block)
+    into one dense column, and stores a column dense whose other values fall into the bin of the frequent
+    one. Such columns count as stored sparse (measured: a fit held 0.21 to 0.45 of its estimate).
     """
+    return _dataset_construction(X, max_bin, bin_sample_rows, rows, dtypes_before, linear_tree, stored_sparse)[0]
+
+
+def _dataset_construction(
+    X: DataFrame,
+    max_bin: int | None = 255,
+    bin_sample_rows: int | None = _BIN_SAMPLE_ROWS,
+    rows: int | None = None,
+    dtypes_before: pd.Series | None = None,
+    linear_tree: bool = False,
+    stored_sparse: dict | None = None,
+) -> tuple[dict[str, int], dict]:
+    """:func:`dataset_construction_bytes`, and the columns of ``X`` that are stored sparse as
+    :func:`columns_stored_sparse` returns them (empty for a frame next to the fit), from one probe of
+    ``X``."""
     sampled = rows is not None
     rows = rows if sampled else X.shape[0]
     max_bin = max_bin if _is_number(max_bin) else 255
@@ -255,13 +292,32 @@ def dataset_construction_bytes(
         kept.append(position)
     cells = rows * len(kept)
     bytes_per_bin = 1 if max_bin <= 255 else 2 if max_bin <= 65_535 else 4
-    values = _probe_values(X, kept, category)
+    names = [X.columns[position] for position in kept]
     if stored_sparse is None:
-        stored = _share_stored_sparse(values)
+        values = _probe_values(X, kept, category)
+        value, share = _most_frequent_values(values)
+        is_sparse = share >= _SPARSE_BIN_MODE_SHARE
+        stored = np.where(is_sparse, 1 - share, 0.0)
+        sparse_columns = {
+            names[place]: (float(value[place]), X.dtypes.iloc[kept[place]] if place in category else None)
+            for place in np.flatnonzero(is_sparse)
+        }
         sample = min(rows, bin_sample_rows) * len(kept) * _nonzero_share(values, not_zero)
     else:
-        names = [X.columns[position] for position in kept]
-        stored = _share_stored_sparse(values, [stored_sparse.get(name) for name in names])
+        not_stored = [stored_sparse.get(name) for name in names]
+        # the levels of the data of the fit, where the column has other ones here or has them in another order
+        # (two unordered category dtypes with the same levels are equal)
+        levels_of_the_fit = {}
+        for place in category:
+            of_the_fit = None if not_stored[place] is None else not_stored[place][1]
+            if of_the_fit is not None and not of_the_fit.categories.equals(X.dtypes.iloc[kept[place]].categories):
+                levels_of_the_fit[place] = of_the_fit
+        values = _probe_values(X, kept, category, levels_of_the_fit)
+        stored = _share_stored_sparse(values, [entry if entry is None else entry[0] for entry in not_stored])
+        for place, entry in enumerate(not_stored):
+            if entry is not None and (entry[1] is None) != (place not in category):
+                stored[place] = 1.0  # a category in one of the two frames only
+        sparse_columns = {}
         sample = 0
     held = {
         "dense": cells * np.result_type(*dtypes).itemsize,
@@ -278,17 +334,19 @@ def dataset_construction_bytes(
         held["dense"] + held["pandas_held"],
         held["dense"] + held["bins"] + held["sample"] + held["raw"],
     )
-    return held
+    return held, sparse_columns
 
 
 def _is_number(value: object) -> bool:
     return isinstance(value, (int, float, np.integer, np.floating)) and not isinstance(value, bool)
 
 
-def _probe_values(X: DataFrame, kept: list[int], category: list[int]) -> np.ndarray:
+def _probe_values(X: DataFrame, kept: list[int], category: list[int], levels: dict | None = None) -> np.ndarray:
     """`_NONZERO_PROBE_ROWS` rows of the columns `kept` (positions) as LightGBM reads their values, in a
     float64 array: a category column (the places `category` in `kept`) by its codes, and a missing value as
-    NaN."""
+    NaN. `levels` has a category dtype for a place whose codes are read with these levels, as LightGBM
+    reads a frame next to the fit with the levels of the data of the fit: a level that is not among them is
+    a missing value."""
     rows = X.shape[0]
     if rows > _NONZERO_PROBE_ROWS:
         # Random rows: rows at a fixed step see one phase of data with a period, such as a panel in its order.
@@ -302,7 +360,10 @@ def _probe_values(X: DataFrame, kept: list[int], category: list[int]) -> np.ndar
     is_numeric = np.ones(len(kept), dtype=bool)
     is_numeric[category] = False
     for place in category:
-        codes = probe.iloc[:, place].array.codes
+        column = probe.iloc[:, place]
+        if levels and place in levels:
+            column = column.cat.set_categories(levels[place].categories)  # as LightGBM does
+        codes = column.array.codes
         values[:, place] = np.where(codes < 0, np.nan, codes)  # -1 is the code of a missing value
     if is_numeric.any():
         values[:, is_numeric] = probe.iloc[:, is_numeric].to_numpy(dtype=np.float64, na_value=np.nan)
@@ -324,9 +385,17 @@ def _most_frequent_values(values: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     """Per column of the probed cells, the value in the middle of its order and the share of the rows that
     have it: the most frequent value where one value fills more than half of the rows. A missing value is a
     value of its own."""
-    middle = np.partition(values, values.shape[0] // 2, axis=0)[values.shape[0] // 2]  # NaN is the largest
-    same = (values == middle) | (np.isnan(values) & np.isnan(middle))
-    return middle, same.mean(axis=0)
+    rows, half = values.shape[0], values.shape[0] // 2
+    # zero is in the middle where more than half of the rows are zero, which needs no order
+    zeros = rows - np.count_nonzero(values, axis=0)
+    middle, share = np.zeros(values.shape[1]), zeros / max(rows, 1)
+    others = np.flatnonzero(zeros * 2 <= rows)
+    if rows and others.size:
+        columns = np.ascontiguousarray(values[:, others].T)  # a column per row of the array: faster to order
+        in_the_middle = np.partition(columns, half, axis=1)[:, half]  # NaN is the largest
+        same = (columns == in_the_middle[:, None]) | (np.isnan(columns) & np.isnan(in_the_middle)[:, None])
+        middle[others], share[others] = in_the_middle, same.mean(axis=1)
+    return middle, share
 
 
 def _share_stored_sparse(values: np.ndarray, not_stored: list | None = None) -> np.ndarray:
@@ -350,21 +419,11 @@ def _share_stored_sparse(values: np.ndarray, not_stored: list | None = None) -> 
 
 def columns_stored_sparse(X: DataFrame) -> dict:
     """The columns of the data of a fit that LightGBM stores sparse, by name, with the value it does not
-    store: the one that fills `_SPARSE_BIN_MODE_SHARE` of the probed rows (a code for a category column, NaN
-    for a missing value). For the datasets LightGBM builds with the bins of that data
-    (:func:`dataset_construction_bytes` with `stored_sparse`)."""
-    kept, category = [], []
-    for position, dtype in enumerate(X.dtypes):
-        if isinstance(dtype, pd.CategoricalDtype):
-            category.append(len(kept))
-        elif np.dtype(dtype.type).kind not in "biuf":
-            continue
-        kept.append(position)
-    values = _probe_values(X, kept, category)
-    if values.size == 0:
-        return {}
-    value, share = _most_frequent_values(values)
-    return {X.columns[kept[place]]: float(value[place]) for place in np.flatnonzero(share >= _SPARSE_BIN_MODE_SHARE)}
+    store and the dtype of a category column (None for another column). The value is the one that fills
+    `_SPARSE_BIN_MODE_SHARE` of the probed rows: a code for a category column, NaN for a missing value. For
+    the datasets LightGBM builds with the bins of that data (:func:`dataset_construction_bytes` with
+    `stored_sparse`)."""
+    return _dataset_construction(X)[1]
 
 
 # TODO: Save dataset to binary and reload for HPO. This will avoid the memory spike overhead when training each model and instead it will only occur once upon saving the dataset.
@@ -431,6 +490,8 @@ class LGBModel(AbstractModel):
             # the metrics of the learning curves are computed on the rows of the fit too
             "metric_on_fit_rows": bool(self._get_ag_params().get("generate_curves", False)),
             "num_quantile_levels": self._num_quantile_levels(),
+            # the CPUs of a fit are those the caller of the estimate passes
+            "num_cpus": None,
         }
 
     def _get_stopping_metric_internal(self):
@@ -474,7 +535,7 @@ class LGBModel(AbstractModel):
         """
         data_mem_usage = get_approximate_df_mem_usage(X).sum()
         parameters = cls._bin_parameters(hyperparameters)
-        held = dataset_construction_bytes(X, **parameters)
+        held, stored_sparse = _dataset_construction(X, **parameters)
         num_samples_val = cls._rows_next_to_the_fit(kwargs)
         # The frames next to the fit (`X_val`, `X_test`) have the columns of `X`: their copies count with
         # their share of its rows, and what LightGBM holds for them is read from their own values.
@@ -483,7 +544,6 @@ class LGBModel(AbstractModel):
         next_to = [frame for frame in next_to if frame is not None and len(frame)]
         held_next = None
         if next_to and all(isinstance(frame, DataFrame) for frame in next_to):
-            stored_sparse = columns_stored_sparse(X)
             held_next = [
                 dataset_construction_bytes(frame, stored_sparse=stored_sparse, **parameters) for frame in next_to
             ]
@@ -506,7 +566,8 @@ class LGBModel(AbstractModel):
         """The arguments of the estimate that an initialized model passes
         (`_estimate_memory_usage_static_kwargs`), with the case that holds more where a caller leaves one
         out or passes None: a metric that runs in Python, and `_QUANTILE_LEVELS_UNKNOWN` levels for a
-        quantile problem (no level for another problem type)."""
+        quantile problem (no level for another problem type). `num_cpus` are the CPUs of the fit, where
+        the caller has them (a fit passes its arguments)."""
         metric_in_python = kwargs.get("metric_in_python")
         levels = kwargs.get("num_quantile_levels")
         if levels is None:
@@ -515,7 +576,17 @@ class LGBModel(AbstractModel):
             "metric_in_python": True if metric_in_python is None else bool(metric_in_python),
             "metric_on_fit_rows": bool(kwargs.get("metric_on_fit_rows", False)),
             "num_quantile_levels": max(int(levels), 0),
+            "num_cpus": kwargs.get("num_cpus"),
         }
+
+    @staticmethod
+    def _num_threads(hyperparameters: dict, num_cpus: object = None) -> int:
+        """The threads LightGBM trains with: `num_threads` where it is set, else the CPUs of the fit, else
+        every CPU of the machine."""
+        for value in (hyperparameters.get("num_threads"), num_cpus):
+            if _is_number(value) and value > 0:
+                return int(value)
+        return ResourceManager.get_cpu_count()
 
     @staticmethod
     def _rows_next_to_the_fit(fit_kwargs: dict) -> int:
@@ -528,10 +599,11 @@ class LGBModel(AbstractModel):
     def _cell_terms(held: dict, frames: float, val_share: float, held_next: list[dict] | None = None) -> dict:
         """What the fit holds for its cells at its two peaks, from :func:`dataset_construction_bytes` of
         the data of the fit and the copies of the frames (`frames`). LightGBM builds the dataset of the
-        fit first and then the ones next to it, with the binned data of the fit held. A dataset next to
-        the fit has the bins of the fit, so no sample of its rows is taken. `held_next` is what the
-        frames next to the fit hold (:func:`dataset_construction_bytes` with `stored_sparse`); where only
-        their rows are known, they count as rows like those of the fit, with their share of its rows."""
+        fit first and then the ones next to it one after the other, with the binned data of the fit and
+        of the ones before held. A dataset next to the fit has the bins of the fit, so no sample of its
+        rows is taken. `held_next` is what the frames next to the fit hold, in the order LightGBM builds
+        their datasets (:func:`dataset_construction_bytes` with `stored_sparse`); where only their rows
+        are known, they count as rows like those of the fit, with their share of its rows."""
         binned = held["bins"] + held["raw"]
         if held_next is None:
             next_to_the_fit = val_share * max(
@@ -539,8 +611,10 @@ class LGBModel(AbstractModel):
             )
             binned_next = val_share * binned
         else:
-            next_to_the_fit = sum(frame["peak"] for frame in held_next)
-            binned_next = sum(frame["bins"] + frame["raw"] for frame in held_next)
+            next_to_the_fit = binned_next = 0
+            for frame in held_next:
+                next_to_the_fit = max(next_to_the_fit, binned_next + frame["peak"])
+                binned_next += frame["bins"] + frame["raw"]
         return {
             "construction_mem_usage": frames + max(held["peak"], binned + next_to_the_fit),
             "training_mem_usage": frames + binned + binned_next,
@@ -586,12 +660,16 @@ class LGBModel(AbstractModel):
         test data), which go through the generator too; a caller that passes the frames in place of it
         (`X_val`, `X_test`) has their rows counted. `X_sample_next` is what the generator makes of a sample
         of each of these frames, with the rows of the frame: with it their cells are read from their own
-        values, and without it they count as rows like those of the fit.
+        values, and without it they count as rows like those of the fit. Samples that come without
+        `num_samples_val` and without the frames bring the rows of the frames with them.
         """
         data_mem_usage = num_samples * num_features * num_bytes_per_cell
         num_samples_val = kwargs.get("num_samples_val")
         if num_samples_val is None:
-            num_samples_val = cls._rows_next_to_the_fit(kwargs)
+            # the frames, or else the rows that the samples of the frames come with
+            num_samples_val = cls._rows_next_to_the_fit(kwargs) or sum(
+                rows for _, rows in kwargs.get("X_sample_next") or ()
+            )
         val_share = num_samples_val / num_samples if num_samples else 0
         parameters = cls._bin_parameters(hyperparameters)
         X_sample = kwargs.get("X_sample")
@@ -605,18 +683,19 @@ class LGBModel(AbstractModel):
             }
         else:
             dtypes_before = kwargs.get("dtypes_before")
-            held = dataset_construction_bytes(X_sample, rows=num_samples, dtypes_before=dtypes_before, **parameters)
-            frames = (1 + val_share) * 3 * held["frame"] + held["levels"]
             held_next = None
             samples_next = [(sample, rows) for sample, rows in kwargs.get("X_sample_next") or () if rows]
+            held, stored_sparse = _dataset_construction(
+                X_sample, rows=num_samples, dtypes_before=dtypes_before, **parameters
+            )
             if samples_next and sum(rows for _, rows in samples_next) == num_samples_val:
-                stored_sparse = columns_stored_sparse(X_sample)
                 held_next = [
                     dataset_construction_bytes(
                         sample, rows=rows, dtypes_before=dtypes_before, stored_sparse=stored_sparse, **parameters
                     )
                     for sample, rows in samples_next
                 ]
+            frames = (1 + val_share) * 3 * held["frame"] + held["levels"]
             terms = cls._cell_terms(held, frames, val_share, held_next)
             frame_before = held["frame"] if dtypes_before is None else num_samples * frame_bytes_per_row(dtypes_before)
             # while the generator runs on the data of the fit; the frames next to it are held as they came
@@ -647,6 +726,7 @@ class LGBModel(AbstractModel):
         num_samples_val: int = 0,
         metric_on_fit_rows: bool = False,
         num_quantile_levels: int = 0,
+        num_cpus: int | None = None,
     ) -> int:
         """
         Utility method to avoid code duplication
@@ -669,9 +749,12 @@ class LGBModel(AbstractModel):
         be no more than the others: every row counts `_ROW_BYTES_PER_TREE_PYTHON_METRIC`. With learning
         curves the metrics are computed on the rows of the fit too (``metric_on_fit_rows``).
 
-        A fit for quantiles holds `_ROW_BYTES_QUANTILE` more per row and `_ROW_BYTES_PER_QUANTILE_LEVEL`
-        per row and level, for up to `_QUANTILE_LEVELS_COUNTED` levels (``num_quantile_levels``, which the
-        estimate of an initialized model passes; 0 is a fit that is not for quantiles).
+        A fit for quantiles (``num_quantile_levels``, which the estimate of an initialized model passes; 0
+        is a fit that is not for quantiles) and a fit with an objective in `_OBJECTIVES_THAT_RENEW_LEAVES`
+        hold `_ROW_BYTES_LEAF_RENEWAL` more per row, and `_LEAF_RENEWAL_BYTES_PER_THREAD_AND_ROW` per row of
+        the fit and thread, up to `_LEAF_RENEWAL_BYTES_PER_THREAD_MAX` per thread, for as many threads as a
+        tree has leaves at the most (`_num_threads` with ``num_cpus``). A fit for quantiles keeps the trees
+        of one booster per level.
         """
         if hyperparameters is None:
             hyperparameters = {}
@@ -683,10 +766,13 @@ class LGBModel(AbstractModel):
         )  # TODO: Extremely crude approximation, can be vastly improved
         n_trees_per_estimator = num_classes if num_classes > 2 else 1
         row_mem_usage = (num_samples + num_samples_val) * _ROW_BYTES
-        if num_quantile_levels:
-            row_mem_usage += (num_samples + num_samples_val) * (
-                _ROW_BYTES_QUANTILE
-                + _ROW_BYTES_PER_QUANTILE_LEVEL * min(num_quantile_levels, _QUANTILE_LEVELS_COUNTED)
+        num_leaves = hyperparameters.get("num_leaves", 31)
+        if num_quantile_levels or hyperparameters.get("objective") in _OBJECTIVES_THAT_RENEW_LEAVES:
+            threads = cls._num_threads(hyperparameters, num_cpus)
+            if _is_number(num_leaves):
+                threads = min(threads, max(int(num_leaves), 1))
+            row_mem_usage += (num_samples + num_samples_val) * _ROW_BYTES_LEAF_RENEWAL + threads * min(
+                _LEAF_RENEWAL_BYTES_PER_THREAD_AND_ROW * num_samples, _LEAF_RENEWAL_BYTES_PER_THREAD_MAX
             )
         if not metric_in_python:
             row_mem_usage_per_tree = (num_samples + num_samples_val) * _ROW_BYTES_PER_TREE
@@ -705,7 +791,6 @@ class LGBModel(AbstractModel):
         )
 
         max_bins = hyperparameters.get("max_bins", 255)
-        num_leaves = hyperparameters.get("num_leaves", 31)
         # Memory usage of histogram based on https://github.com/microsoft/LightGBM/issues/562#issuecomment-304524592
         histogram_mem_usage_bytes = 20 * max_bins * num_features * num_leaves
         histogram_mem_usage_bytes_max = hyperparameters.get("histogram_pool_size", None)
@@ -721,6 +806,7 @@ class LGBModel(AbstractModel):
         mem_size_estimators = (
             n_estimators_min * mem_size_per_estimator
         )  # memory estimate after fitting up to 5000 estimators
+        mem_size_estimators *= max(num_quantile_levels, 1)  # a booster per level
 
         # Fixed overhead of a LightGBM fit (library init, threading buffers): measured
         # ~25-40 MB regardless of data size; without it small fits are underestimated 3-10x.
