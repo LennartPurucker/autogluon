@@ -1049,8 +1049,58 @@ def test_a_fit_for_quantiles_holds_more_per_row_with_more_levels(tmp_path, monke
             num_samples=fit, num_features=2, X_sample=X.iloc[:ROWS], **kwargs
         ),
     ]:
-        assert static(problem_type="quantile") == static(num_quantile_levels=None) == static()
+        assert static(num_quantile_levels=None) == static(problem_type="regression") == static()
         assert static(num_quantile_levels=9) - static() == fit * (32 + 4 * 9)
+        # a quantile problem without the number of its levels counts nine of them
+        assert lgb_model._QUANTILE_LEVELS_UNKNOWN == 9
+        for unknown in [{}, {"num_quantile_levels": None}]:
+            assert static(problem_type="quantile", **unknown) == static(num_quantile_levels=9)
+        assert static(problem_type="quantile", num_quantile_levels=2) == static(num_quantile_levels=2)
+        assert static(problem_type="quantile", num_quantile_levels=0) == static(num_quantile_levels=-3) == static()
+
+
+def test_a_call_that_leaves_out_what_a_model_knows_is_estimated_for_the_case_that_holds_more():
+    """The public static estimate and the estimate of a bag in distributed mode pass the problem type and no
+    metric, and the Prep models pass the frames next to the fit and not their rows."""
+    assert LGBModel._what_a_model_knows({}) == {
+        "metric_in_python": True,
+        "metric_on_fit_rows": False,
+        "num_quantile_levels": 0,
+    }
+    assert LGBModel._what_a_model_knows(
+        {"metric_in_python": None, "metric_on_fit_rows": None, "num_quantile_levels": None, "problem_type": "quantile"}
+    ) == {"metric_in_python": True, "metric_on_fit_rows": False, "num_quantile_levels": 9}
+    assert LGBModel._what_a_model_knows(
+        {"metric_in_python": False, "metric_on_fit_rows": True, "num_quantile_levels": 3, "problem_type": "quantile"}
+    ) == {"metric_in_python": False, "metric_on_fit_rows": True, "num_quantile_levels": 3}
+    fit = 100_000
+    X = pd.DataFrame(np.ones((fit, 2), dtype="uint8"), columns=["a", "b"])
+    y = pd.Series(np.linspace(0, 1, fit))
+    for static in [
+        lambda **kwargs: LGBModel._estimate_memory_usage_static(X=X, **kwargs),
+        lambda **kwargs: LGBModel._estimate_memory_usage_static_lite(num_samples=fit, num_features=2, **kwargs),
+        lambda **kwargs: LGBModel._estimate_memory_usage_static_lite(
+            num_samples=fit, num_features=2, X_sample=X.iloc[:ROWS], **kwargs
+        ),
+    ]:
+        assert static(metric_in_python=None) == static(metric_in_python=True) == static()
+        # 20 bytes per row and tree less, with the 30 trees of an iteration
+        assert static(num_classes=30) - static(num_classes=30, metric_in_python=False) == fit * 30 * (44 - 24)
+    public = LGBModel.estimate_memory_usage_static(X=X, y=y, problem_type="quantile")
+    assert public - LGBModel.estimate_memory_usage_static(X=X, y=y, problem_type="regression") == fit * (32 + 4 * 9)
+    # the frames next to the fit in place of their rows, as the Prep models pass them
+    for lite in [
+        lambda **kwargs: LGBModel._estimate_memory_usage_static_lite(num_samples=fit, num_features=2, **kwargs),
+        lambda **kwargs: LGBModel._estimate_memory_usage_static_lite(
+            num_samples=fit, num_features=2, X_sample=X.iloc[:ROWS], **kwargs
+        ),
+    ]:
+        rows = lite(num_samples_val=30_000)
+        assert lite(X_val=X.iloc[:30_000]) == lite(X_val=X.iloc[:10_000], X_test=X.iloc[:20_000]) == rows
+        assert lite(X_val=None, num_samples_val=None) == lite()
+        # the rows of the caller count before the frames
+        assert lite(X_val=X, num_samples_val=30_000) == rows
+        assert lite(X_val=X, num_samples_val=0) == lite()
 
 
 def test_the_core_passes_nothing_for_a_model_that_names_nothing():

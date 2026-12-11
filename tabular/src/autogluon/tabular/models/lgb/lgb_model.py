@@ -73,6 +73,8 @@ _ROW_BYTES_PER_TREE_PYTHON_METRIC_ROW = 64
 # to 39 levels: 8 to 68 bytes per row, and 28 to 68 with sample weights (1 to 19 levels).
 _ROW_BYTES_QUANTILE = 32
 _ROW_BYTES_PER_QUANTILE_LEVEL = 4
+# The levels counted for a quantile problem where the caller of the estimate does not say how many there are.
+_QUANTILE_LEVELS_UNKNOWN = 9
 # What LightGBM keeps per cell for the linear models of `linear_tree`: the value as a float.
 _RAW_BYTES_PER_VALUE = 4
 # Frames of the size of the frame a model generator is given that a fit holds while the generator runs:
@@ -403,10 +405,24 @@ class LGBModel(AbstractModel):
             num_samples=X.shape[0],
             num_samples_val=num_samples_val,
             **cls._cell_terms(held, frames, val_share),
-            metric_in_python=kwargs.get("metric_in_python", True),
-            metric_on_fit_rows=kwargs.get("metric_on_fit_rows", False),
-            num_quantile_levels=kwargs.get("num_quantile_levels") or 0,
+            **cls._what_a_model_knows(kwargs),
         )
+
+    @staticmethod
+    def _what_a_model_knows(kwargs: dict) -> dict:
+        """The arguments of the estimate that an initialized model passes
+        (`_estimate_memory_usage_static_kwargs`), with the case that holds more where a caller leaves one
+        out or passes None: a metric that runs in Python, and `_QUANTILE_LEVELS_UNKNOWN` levels for a
+        quantile problem (no level for another problem type)."""
+        metric_in_python = kwargs.get("metric_in_python")
+        levels = kwargs.get("num_quantile_levels")
+        if levels is None:
+            levels = _QUANTILE_LEVELS_UNKNOWN if kwargs.get("problem_type") == QUANTILE else 0
+        return {
+            "metric_in_python": True if metric_in_python is None else bool(metric_in_python),
+            "metric_on_fit_rows": bool(kwargs.get("metric_on_fit_rows", False)),
+            "num_quantile_levels": max(int(levels), 0),
+        }
 
     @staticmethod
     def _rows_next_to_the_fit(fit_kwargs: dict) -> int:
@@ -466,10 +482,13 @@ class LGBModel(AbstractModel):
         of the frame than a model without a generator holds: the output of the generator. It is also at
         least what the fit holds while the generator runs, `_GENERATOR_FRAMES` frames of the dtypes the
         generator is given. `num_samples_val` are the rows of the frames next to the fit (validation and
-        test data), which go through the generator too.
+        test data), which go through the generator too; a caller that passes the frames in place of it
+        (`X_val`, `X_test`) has their rows counted.
         """
         data_mem_usage = num_samples * num_features * num_bytes_per_cell
-        num_samples_val = kwargs.get("num_samples_val") or 0
+        num_samples_val = kwargs.get("num_samples_val")
+        if num_samples_val is None:
+            num_samples_val = cls._rows_next_to_the_fit(kwargs)
         val_share = num_samples_val / num_samples if num_samples else 0
         parameters = cls._bin_parameters(hyperparameters)
         X_sample = kwargs.get("X_sample")
@@ -498,9 +517,7 @@ class LGBModel(AbstractModel):
             num_samples=num_samples,
             num_samples_val=num_samples_val,
             **terms,
-            metric_in_python=kwargs.get("metric_in_python", True),
-            metric_on_fit_rows=kwargs.get("metric_on_fit_rows", False),
-            num_quantile_levels=kwargs.get("num_quantile_levels") or 0,
+            **cls._what_a_model_knows(kwargs),
         )
 
     @classmethod
@@ -540,8 +557,8 @@ class LGBModel(AbstractModel):
         curves the metrics are computed on the rows of the fit too (``metric_on_fit_rows``).
 
         A fit for quantiles holds `_ROW_BYTES_QUANTILE` more per row and `_ROW_BYTES_PER_QUANTILE_LEVEL`
-        per row and level (``num_quantile_levels``, which the estimate of an initialized model passes; a
-        call without it is estimated as a regression).
+        per row and level (``num_quantile_levels``, which the estimate of an initialized model passes; 0
+        is a fit that is not for quantiles).
         """
         if hyperparameters is None:
             hyperparameters = {}
