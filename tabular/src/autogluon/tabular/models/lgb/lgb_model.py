@@ -341,12 +341,18 @@ class LGBModel(AbstractModel):
         )
         return native is None
 
+    def _num_quantile_levels(self) -> int:
+        """The boosters a fit for quantiles trains, one per level (a list or an array); 0 for another fit."""
+        if self.problem_type != QUANTILE or self.quantile_levels is None:
+            return 0
+        return len(self.quantile_levels)
+
     def _estimate_memory_usage_static_kwargs(self) -> dict:
         return {
             "metric_in_python": self._metric_in_python(),
             # the metrics of the learning curves are computed on the rows of the fit too
             "metric_on_fit_rows": bool(self._get_ag_params().get("generate_curves", False)),
-            "num_quantile_levels": len(self.quantile_levels or []) if self.problem_type == QUANTILE else 0,
+            "num_quantile_levels": self._num_quantile_levels(),
         }
 
     def _get_stopping_metric_internal(self):

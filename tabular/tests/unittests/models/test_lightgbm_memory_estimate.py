@@ -1041,6 +1041,13 @@ def test_a_fit_for_quantiles_holds_more_per_row_with_more_levels(tmp_path, monke
         }
         estimates[levels] = model.estimate_memory_usage(X=X, y=y)
         assert estimates[levels] - estimates[0] == fit * (32 + 4 * levels)
+    # the levels of a model can be an array, as a predictor passes them
+    for levels in [np.array([0.1, 0.5, 0.9]), [0.1, 0.5, 0.9], (0.1, 0.5, 0.9), np.array([]), None]:
+        model = LGBModel(path=str(tmp_path / "a"), name="a", problem_type="quantile", eval_metric="pinball_loss")
+        model.quantile_levels = levels
+        assert model._num_quantile_levels() == (0 if levels is None else len(levels))
+        model.problem_type = "regression"
+        assert model._num_quantile_levels() == 0
     # a static call without the levels is the one of a regression
     for static in [
         lambda **kwargs: LGBModel._estimate_memory_usage_static(X=X, **kwargs),
