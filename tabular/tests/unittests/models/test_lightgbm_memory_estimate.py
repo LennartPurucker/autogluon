@@ -1,5 +1,6 @@
-"""The memory estimate of LightGBM counts what LightGBM holds while it builds its dataset from a frame: the dense
-array, the binned data and the sample it finds the bins from."""
+"""The memory estimate of LightGBM counts what a fit holds for its data. While LightGBM builds its dataset from a
+frame: the codes of the category columns in pandas, the dense array, the binned data, the sample the bins are
+found from, and the copies of the frame. While it trains: the binned data, the copies, and what it holds per row."""
 
 from __future__ import annotations
 
@@ -8,9 +9,30 @@ import pandas as pd
 import pytest
 
 from autogluon.common.utils.pandas_utils import get_approximate_df_mem_usage
-from autogluon.tabular.models.lgb.lgb_model import LGBModel, bin_sample_bytes, dense_conversion_bytes
+from autogluon.tabular.models.lgb import lgb_model
+from autogluon.tabular.models.lgb.lgb_model import LGBModel, dataset_construction_bytes
 
 ROWS = 200
+PER_VALUE = lgb_model._BIN_SAMPLE_BYTES_PER_VALUE
+ROW, ROW_PER_TREE = lgb_model._ROW_BYTES, lgb_model._ROW_BYTES_PER_TREE
+
+
+def dense_bytes(X: pd.DataFrame) -> int:
+    return dataset_construction_bytes(X)["dense"]
+
+
+def bin_sample_bytes(X: pd.DataFrame, **kwargs) -> int:
+    return dataset_construction_bytes(X, **kwargs)["sample"]
+
+
+def _construction(X: pd.DataFrame) -> int:
+    """What a fit holds for the data while LightGBM builds its dataset: the peak of that, two copies of the frame
+    and the rows."""
+    return dataset_construction_bytes(X)["peak"] + 2 * get_approximate_df_mem_usage(X).sum() + len(X) * ROW
+
+
+def dataset_construction_peak_bytes(X: pd.DataFrame, **kwargs) -> int:
+    return dataset_construction_bytes(X, **kwargs)["peak"]
 
 
 def _frame(**columns: object) -> pd.DataFrame:
@@ -65,13 +87,48 @@ def test_a_category_with_many_levels_has_wider_codes():
     levels = 40_000
     X = pd.DataFrame({"g": np.zeros(levels, dtype="uint8"), "c": pd.Categorical(np.arange(levels))})
     assert X["c"].cat.codes.dtype == np.int32
-    assert dense_conversion_bytes(X) == levels * 2 * (8 + 1)
+    assert dense_bytes(X) == levels * 2 * 8
 
 
 @pytest.mark.parametrize("name", FRAMES)
-def test_dense_conversion_bytes_follow_the_dtype_of_the_array(name):
+def test_the_dense_array_and_the_bins_follow_the_dtype_of_the_array(name):
     X, itemsize = FRAMES[name]
-    assert dense_conversion_bytes(X) == X.shape[0] * X.shape[1] * (itemsize + 1)
+    held = dataset_construction_bytes(X)
+    assert held["dense"] == X.shape[0] * X.shape[1] * itemsize
+    assert held["bins"] == X.shape[0] * X.shape[1]
+
+
+@pytest.mark.parametrize(("max_bin", "bytes_per_bin"), [(63, 1), (255, 1), (256, 2), (65_535, 2), (65_536, 4)])
+def test_the_bins_are_wider_with_more_of_them(max_bin, bytes_per_bin):
+    X, _ = FRAMES["uint8"]
+    assert dataset_construction_bytes(X, max_bin=max_bin)["bins"] == X.shape[0] * X.shape[1] * bytes_per_bin
+    static = LGBModel._estimate_memory_usage_static(X=_ones(), hyperparameters={"max_bin": max_bin})
+    assert static - LGBModel._estimate_memory_usage_static(X=_ones()) == _ones().size * (bytes_per_bin - 1)
+
+
+def test_a_column_wider_than_float64_counts_as_float64():
+    X = pd.DataFrame({"g": np.ones(ROWS, dtype="uint8"), "w": np.ones(ROWS, dtype=np.longdouble)})
+    assert dense_bytes(X) == ROWS * 2 * 8
+
+
+@pytest.mark.parametrize(
+    "column",
+    [
+        pd.Series(["a", "b"] * (ROWS // 2), dtype=object),
+        pd.Series(pd.date_range("2020-01-01", periods=ROWS)),
+        pd.Series(pd.to_timedelta(np.arange(ROWS), unit="s")),
+        pd.Series(["a", "b"] * (ROWS // 2), dtype="string"),
+    ],
+    ids=["object", "datetime", "timedelta", "string"],
+)
+def test_a_column_the_model_does_not_take_is_left_out(column):
+    """The model takes numeric, bool and category columns, so no other one reaches LightGBM: next to 30 uint8
+    columns it neither makes the array float64 nor adds cells."""
+    X, _ = FRAMES["uint8"]
+    assert dataset_construction_bytes(X.assign(other=column)) == dataset_construction_bytes(X)
+    assert dataset_construction_bytes(X.assign(other=column)[["other"]]) == dict.fromkeys(
+        ["dense", "bins", "sample", "pandas", "pandas_held", "peak"], 0
+    )
 
 
 @pytest.mark.parametrize("name", FRAMES)
@@ -85,8 +142,7 @@ def test_the_dtype_is_the_one_lightgbm_converts_to(name, monkeypatch):
         seen.append(np.dtype(target_dtype))
         return convert(data, target_dtype=target_dtype)
 
-    if not hasattr(lightgbm.basic, "_pandas_to_numpy"):
-        pytest.skip("this LightGBM converts a frame in another function")
+    assert convert is not None, "LightGBM converts a frame in another function: check the dtype rule against it"
     monkeypatch.setattr(lightgbm.basic, "_pandas_to_numpy", recording)
     y = np.arange(ROWS) % 2
     lightgbm.Dataset(X, label=y).construct()
@@ -98,7 +154,8 @@ def test_a_frame_of_narrow_columns_is_estimated_by_its_dense_array():
     data = get_approximate_df_mem_usage(X).sum()
     estimate = LGBModel._estimate_memory_usage_static(X=X)
     without = LGBModel._estimate_memory_usage_common(num_features=X.shape[1], data_mem_usage=data)
-    held = X.shape[0] * X.shape[1] * 9 + bin_sample_bytes(X)
+    held = _construction(X)
+    assert held == X.shape[0] * X.shape[1] * 9 + bin_sample_bytes(X) + 2 * data + ROWS * ROW
     assert held > data * 5.25
     assert estimate - without == pytest.approx(held - data * 5.25, abs=2)
 
@@ -110,9 +167,36 @@ def test_a_frame_of_float64_columns_keeps_its_estimate():
     assert estimate == LGBModel._estimate_memory_usage_common(num_features=X.shape[1], data_mem_usage=data)
 
 
-def test_the_estimate_without_a_frame_is_unchanged():
+def test_the_estimate_without_a_frame_is_unchanged_where_the_cells_hold_more_than_the_rows():
     lite = LGBModel._estimate_memory_usage_static_lite(num_samples=1000, num_features=50)
     assert lite == LGBModel._estimate_memory_usage_common(num_features=50, data_mem_usage=1000 * 50 * 4)
+
+
+@pytest.mark.parametrize(("num_classes", "trees"), [(None, 1), (2, 1), (3, 3), (30, 30)])
+def test_many_rows_of_few_columns_are_estimated_by_their_rows(num_classes, trees):
+    """A fit holds 60 bytes per row and 20 more per row and tree of an iteration, whatever the columns.
+    Measured on 5 million rows of 2 uint8 columns and 30 classes: 3.2 GB, where the cells are 10 MB."""
+    rows = 100_000
+    X = pd.DataFrame(np.ones((rows, 2), dtype="uint8"), columns=["a", "b"])
+    data = get_approximate_df_mem_usage(X).sum()
+    without = LGBModel._estimate_memory_usage_common(num_features=2, data_mem_usage=data, num_classes=num_classes)
+    crude = data * 5 + data / 4 * (num_classes or 1)
+    training = 2 * data + rows * 2 + rows * (ROW + ROW_PER_TREE * trees)
+    construction = _construction(X)
+    assert LGBModel._estimate_memory_usage_static(X=X, num_classes=num_classes) - without == pytest.approx(
+        max(training, construction) - crude, abs=2
+    )
+    # the same without the frame, where the cells count as float32 and only the training side is known
+    lite_data = rows * 2 * 4
+    lite_without = LGBModel._estimate_memory_usage_common(
+        num_features=2, data_mem_usage=lite_data, num_classes=num_classes
+    )
+    lite = LGBModel._estimate_memory_usage_static_lite(num_samples=rows, num_features=2, num_classes=num_classes)
+    lite_crude = lite_data * 5 + lite_data / 4 * (num_classes or 1)
+    assert lite - lite_without == pytest.approx(
+        2 * lite_data + rows * 2 + rows * (ROW + ROW_PER_TREE * trees) - lite_crude, abs=2
+    )
+    assert (training > construction) == (trees > 1), "with more classes the rows hold the most while it trains"
 
 
 def _wide(rows: int, share_not_zero: float, columns: int = 40) -> pd.DataFrame:
@@ -121,45 +205,128 @@ def _wide(rows: int, share_not_zero: float, columns: int = 40) -> pd.DataFrame:
     return pd.DataFrame(values.astype("uint8"), columns=[f"g{i}" for i in range(columns)])
 
 
-def test_the_bin_sample_counts_18_bytes_per_value_that_is_not_zero():
+def _ones(rows: int = ROWS, columns: int = 30) -> pd.DataFrame:
+    return pd.DataFrame(np.ones((rows, columns), dtype="uint8"), columns=[f"g{i}" for i in range(columns)])
+
+
+def test_the_bin_sample_counts_every_value_that_is_not_zero():
     X = _wide(rows=2_000, share_not_zero=1.0)
-    assert bin_sample_bytes(X) == 2_000 * 40 * 18
+    assert PER_VALUE == 18
+    assert bin_sample_bytes(X) == 2_000 * 40 * PER_VALUE
     assert bin_sample_bytes(_wide(rows=2_000, share_not_zero=0.0)) == 0
     assert bin_sample_bytes(X.iloc[:0]) == 0 and bin_sample_bytes(X.iloc[:, :0]) == 0
+    assert bin_sample_bytes(X.astype(bool)) == 2_000 * 40 * PER_VALUE, "True is not zero"
+    assert bin_sample_bytes(_wide(rows=2_000, share_not_zero=0.0).astype(bool)) == 0
 
 
 @pytest.mark.parametrize("share", [0.02, 0.3, 0.7])
 def test_the_bin_sample_follows_the_share_of_values_that_are_not_zero(share):
     X = _wide(rows=20_000, share_not_zero=share)
-    exact = np.count_nonzero(X.to_numpy()) * 18
+    exact = np.count_nonzero(X.to_numpy()) * PER_VALUE
     assert bin_sample_bytes(X) == pytest.approx(exact, rel=0.1)
+
+
+@pytest.mark.parametrize(
+    "rows_not_zero", ["every hundredth", "all but every hundredth", "the first tenth", "the last tenth"]
+)
+def test_the_rows_that_are_read_for_the_share_do_not_follow_a_pattern_of_the_data(rows_not_zero):
+    """100,000 rows are read at 1,000 of them. Read at a fixed step, those are rows 0, 100, 200 and so on, which
+    are all zero or all not zero in data with that period; read from the top, they are the first rows."""
+    rows = 100_000
+    not_zero = np.zeros(rows, dtype=bool)
+    if "hundredth" in rows_not_zero:
+        not_zero[::100] = True
+        not_zero = ~not_zero if rows_not_zero.startswith("all but") else not_zero
+    else:
+        not_zero[: rows // 10] = True
+        not_zero = not_zero[::-1] if rows_not_zero.startswith("the last") else not_zero
+    X = pd.DataFrame({f"g{i}": not_zero.astype("uint8") for i in range(4)})
+    exact = int(not_zero.sum()) * 4 * PER_VALUE
+    assert bin_sample_bytes(X) == pytest.approx(exact, rel=0.5, abs=0.005 * rows * 4 * PER_VALUE)
+    assert bin_sample_bytes(X) > 0
 
 
 def test_the_bin_sample_stops_at_the_rows_lightgbm_reads():
     X = _wide(rows=250_000, share_not_zero=1.0, columns=4)
-    assert bin_sample_bytes(X) == 200_000 * 4 * 18
+    assert bin_sample_bytes(X) == 200_000 * 4 * PER_VALUE
+    assert bin_sample_bytes(X, bin_sample_rows=50_000) == 50_000 * 4 * PER_VALUE
+    params = {"bin_construct_sample_cnt": 50_000}
+    static = LGBModel._estimate_memory_usage_static(X=X, hyperparameters=params)
+    assert LGBModel._estimate_memory_usage_static(X=X) - static == 150_000 * 4 * PER_VALUE
 
 
-def test_a_missing_value_and_a_category_are_not_zero():
+def test_a_missing_value_is_not_zero_and_the_first_level_of_a_category_is():
     X = pd.DataFrame({"f": np.zeros(ROWS), "g": np.zeros(ROWS, dtype="uint8")})
     assert bin_sample_bytes(X) == 0
     X["f"] = np.nan
-    assert bin_sample_bytes(X) == ROWS * 18
-    X["c"] = pd.Categorical(np.zeros(ROWS, dtype=int))
-    assert bin_sample_bytes(X) == 2 * ROWS * 18
-    assert bin_sample_bytes(X.astype({"g": "Int8"})) == 2 * ROWS * 18
-    assert bin_sample_bytes(_first_row_missing(X.astype({"g": "Int8"})[["g"]])) == 18
+    assert bin_sample_bytes(X) == ROWS * PER_VALUE
+    assert bin_sample_bytes(X.astype({"g": "Int8"})) == ROWS * PER_VALUE
+    assert bin_sample_bytes(_first_row_missing(X.astype({"g": "Int8"})[["g"]])) == PER_VALUE
+    # LightGBM gets the codes of a category column: the first level is 0, a missing value is NaN
+    levels = pd.Categorical.from_codes(np.arange(ROWS) % 4, categories=list("abcd"))
+    assert bin_sample_bytes(pd.DataFrame({"c": levels})) == ROWS * 3 / 4 * PER_VALUE
+    one_level = pd.Categorical.from_codes(np.zeros(ROWS, dtype=int), categories=["a"])
+    assert bin_sample_bytes(pd.DataFrame({"c": one_level})) == 0
+    with_missing = pd.Categorical.from_codes(np.where(np.arange(ROWS) < 20, -1, 0), categories=["a"])
+    assert bin_sample_bytes(pd.DataFrame({"c": with_missing})) == 20 * PER_VALUE
+
+
+@pytest.mark.parametrize(("codes_dtype", "levels"), [("int8", 20), ("int16", 300)])
+def test_category_columns_with_a_missing_value_are_estimated_by_their_codes_in_pandas(codes_dtype, levels):
+    """LightGBM makes the codes of such a column float64 in pandas before the array exists: 24 bytes and the
+    codes per cell at the most, 8 of them held while the array is made. Measured on 300,000 rows of 300 such
+    columns: 25.0 bytes per cell (26.0 with int16 codes), where the array and the bins are 9."""
+    rng = np.random.default_rng(4)
+    codes = rng.integers(0, levels, size=(ROWS, 6))
+    codes[0, :3] = -1  # three columns with a missing value, three without
+    categories = [f"v{level}" for level in range(levels)]
+    X = pd.DataFrame({f"c{i}": pd.Categorical.from_codes(codes[:, i], categories=categories) for i in range(6)})
+    itemsize = np.dtype(codes_dtype).itemsize
+    assert X["c0"].cat.codes.dtype == codes_dtype
+    held = dataset_construction_bytes(X)
+    assert held["dense"] == ROWS * 6 * 8
+    assert held["pandas"] == ROWS * (3 * (24 + itemsize) + 3 * 2 * itemsize)
+    assert held["pandas_held"] == ROWS * (3 * 8 + 3 * itemsize)
+    only_missing = X[["c0", "c1", "c2"]]
+    assert dataset_construction_bytes(only_missing)["pandas"] == ROWS * 3 * (24 + itemsize)
+    # without the sample, as for the rows past the ones LightGBM reads, the step in pandas is the peak
+    assert dataset_construction_peak_bytes(only_missing, bin_sample_rows=0) == ROWS * 3 * (24 + itemsize)
+
+
+def test_a_missing_value_in_the_last_category_column_is_found():
+    """Every category column is read, also after a column made the array float64."""
+    X = pd.DataFrame({"f": np.ones(ROWS), "c": _category(missing=False), "d": _category(missing=True)})
+    held = dataset_construction_bytes(X)
+    assert held["pandas"] == ROWS * (2 * 1 + 24 + 1) and held["pandas_held"] == ROWS * (1 + 8)
+
+
+def test_the_peak_is_the_largest_of_the_three_steps():
+    missing = pd.Categorical.from_codes(np.where(np.arange(ROWS) < 20, -1, 0), categories=["a"])
+    zeros = {f"g{i}": np.zeros(ROWS, dtype="uint8") for i in range(7)}
+    # the codes in pandas: every column is a category with a missing value, and little of it is not zero
+    held = dataset_construction_bytes(pd.DataFrame({"c": missing, "d": missing}))
+    assert held["peak"] == held["pandas"] == ROWS * 2 * 25
+    assert held["pandas"] > max(held["dense"] + held["bins"] + held["sample"], held["dense"] + held["pandas_held"])
+    # the array with what pandas still holds: three such columns next to seven of zeros
+    held = dataset_construction_bytes(pd.DataFrame({"c": missing, "d": missing, "e": missing, **zeros}))
+    assert held["peak"] == held["dense"] + held["pandas_held"] == ROWS * (10 * 8 + 3 * 8)
+    assert held["peak"] > held["dense"] + held["bins"] + held["sample"] and held["peak"] > held["pandas"]
+    # the array with the sample and the bins: values that are not zero
+    held = dataset_construction_bytes(_ones())
+    assert held["peak"] == held["dense"] + held["bins"] + held["sample"] == _ones().size * (4 + 1 + PER_VALUE)
+    assert held["pandas"] == held["pandas_held"] == 0
 
 
 def test_narrow_columns_that_are_not_zero_are_estimated_above_their_dense_array():
     """What a fit held on 100,000 rows of 2,000 such columns and one float64 column was 4.7 GB, where the dense
     array and the binned data are 1.8 GB."""
     X = _frame(**{f"g{i}": np.arange(ROWS, dtype="uint8") % 5 + 1 for i in range(30)}, f=np.linspace(1, 2, ROWS))
-    dense, sample = dense_conversion_bytes(X), bin_sample_bytes(X)
-    assert dense == ROWS * 31 * 9 and sample == ROWS * 31 * 18
+    held = dataset_construction_bytes(X)
+    assert held["dense"] + held["bins"] == ROWS * 31 * 9 and held["sample"] == ROWS * 31 * PER_VALUE
     data = get_approximate_df_mem_usage(X).sum()
     without = LGBModel._estimate_memory_usage_common(num_features=X.shape[1], data_mem_usage=data)
-    assert LGBModel._estimate_memory_usage_static(X=X) - without == pytest.approx(dense + sample - data * 5.25, abs=2)
+    added = ROWS * 31 * (9 + PER_VALUE) + 2 * data + ROWS * ROW
+    assert LGBModel._estimate_memory_usage_static(X=X) - without == pytest.approx(added - data * 5.25, abs=2)
 
 
 def test_the_estimate_never_goes_below_the_one_without_the_frame_terms():
@@ -172,8 +339,36 @@ def test_the_estimate_never_goes_below_the_one_without_the_frame_terms():
         assert LGBModel._estimate_memory_usage_static(X=X) >= without
 
 
-def test_the_prep_model_doubles_the_estimate_of_the_frame():
-    from autogluon.tabular.models.tabprep.prep_lgb_model import PrepLGBModel
+def _initialized(X: pd.DataFrame, tmp_path, hyperparameters: dict | None = None) -> tuple[LGBModel, pd.Series]:
+    y = pd.Series(np.arange(len(X)) % 2)
+    model = LGBModel(
+        path=str(tmp_path), name="m", problem_type="binary", eval_metric="roc_auc", hyperparameters=hyperparameters
+    )
+    model.initialize(X=X, y=y)
+    return model, y
 
-    X, _ = FRAMES["uint8 and one float64"]
-    assert PrepLGBModel._estimate_memory_usage_static(X=X) == 2 * LGBModel._estimate_memory_usage_static(X=X)
+
+def test_a_model_estimates_with_the_frame_it_is_fitted_on(tmp_path):
+    """The path a fit takes: the estimate of an initialized model holds what the frame adds."""
+    X = _frame(**{f"g{i}": np.arange(ROWS, dtype="uint8") % 5 + 1 for i in range(30)}, f=np.linspace(1, 2, ROWS))
+    model, y = _initialized(X, tmp_path)
+    data = get_approximate_df_mem_usage(X).sum()
+    without = LGBModel._estimate_memory_usage_common(
+        num_features=X.shape[1], data_mem_usage=data, hyperparameters=model._get_model_params(), num_classes=2
+    )
+    assert _construction(X) > data * 5.25 + data / 4 * 2
+    assert model.estimate_memory_usage(X=X, y=y) - without == pytest.approx(
+        _construction(X) - (data * 5 + data / 4 * 2), abs=2
+    )
+
+
+def test_a_model_with_a_feature_generator_of_its_own_is_estimated_without_the_frame(tmp_path):
+    """Such a model is estimated before its generator ran, from the rows and the columns the generator will
+    give it, so what the frame adds is not part of its estimate."""
+    X = _frame(**{f"g{i}": np.arange(ROWS, dtype="uint8") % 5 + 1 for i in range(30)}, f=np.linspace(1, 2, ROWS))
+    generators = {"feature_generators": [["IdentityFeatureGenerator", {}]]}
+    model, y = _initialized(X, tmp_path, {"ag.model_specific_feature_generator_kwargs": generators})
+    lite = LGBModel._estimate_memory_usage_static_lite(
+        num_samples=ROWS, num_features=X.shape[1], hyperparameters=model._get_model_params(), num_classes=2
+    )
+    assert model.estimate_memory_usage(X=X, y=y) == lite

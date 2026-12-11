@@ -1058,7 +1058,7 @@ class ParallelFoldFittingStrategy(FoldFittingStrategy):
                     resources_model=self.resources_model,
                     head_node_id=head_node_id,
                     kwargs=self.model_base_kwargs,
-                    gpu_slot=slot,
+                    slot=slot,
                 )
                 job_fold_map[ref] = fold_ctx
                 job_slot_map[ref] = slot
@@ -1222,12 +1222,12 @@ class ParallelFoldFittingStrategy(FoldFittingStrategy):
         head_node_id: str,
         kwargs: dict,
         resources_model: dict = None,
-        gpu_slot: int | None = None,
+        slot: int | None = None,
     ):
         """Hand one fold to Ray.
 
-        `gpu_slot` is the slot of the GPU plan the fold runs in, for the caller that knows which slot is
-        free; without it the slots go around by `task_id`.
+        `slot` is the one of the `num_parallel_jobs` slots the fold runs in, for the caller that knows which
+        slot is free: it decides the GPUs of the fold. Without it the slots go around by `task_id`.
         """
         if resources_model is None:
             resources_model = resources
@@ -1258,7 +1258,7 @@ class ParallelFoldFittingStrategy(FoldFittingStrategy):
         if gpus_per_task >= 1:
             gpus_per_task = int(gpus_per_task)
         gpu_assignments[task_id] = self._calculate_gpu_assignment(
-            task_id=task_id if gpu_slot is None else gpu_slot, gpus_per_task=gpus_per_task, total_gpus=self.num_gpus
+            task_id=task_id if slot is None else slot, gpus_per_task=gpus_per_task, total_gpus=self.num_gpus
         )
         return self._ray_fit.options(
             **resources,
@@ -1372,14 +1372,19 @@ class ParallelFoldFittingStrategy(FoldFittingStrategy):
         resources = resources_info.get("resources_per_job")
         if "num_gpus" not in resources:
             resources["num_gpus"] = 0
-        num_parallel_jobs = resources_info.get("num_parallel_jobs")
-        batches = resources_info.get("batches")
+        # A count of folds: with a share of a GPU per fold the calculator returns a float (1 GPU and 0.3 of it
+        # per fold: 3.33), and the folds that run at a time are the whole ones.
+        num_parallel_jobs = max(1, int(resources_info.get("num_parallel_jobs") + 1e-9))
         if num_parallel_jobs > user_specified_num_folds_parallel:
             # The folds at a time that were asked for, lowered to what memory holds, are the limit. A fold gets
             # whole CPUs, so more folds can fit the CPUs than that (6 CPUs and 4 folds at a time: 1 CPU per fold,
-            # 6 folds), and CPUs given per fold by the user say nothing about memory.
+            # 6 folds), and CPUs or GPUs given per fold say nothing about memory: of the two limits the lower
+            # one holds, also for a bag whose CPUs per fold the parallel fit of the trainer set.
             num_parallel_jobs = user_specified_num_folds_parallel
-            batches = math.ceil(num_jobs / num_parallel_jobs)
+            if user_resources_per_job is None or "num_cpus" not in user_resources_per_job:
+                # fewer folds at a time leave each of them more CPUs, unless their CPUs were given
+                resources["cpu"] = max(resources["cpu"], self.num_cpus // num_parallel_jobs)
+        batches = math.ceil(num_jobs / num_parallel_jobs)
 
         # renname key to match ray job requirement
         resources["num_cpus"] = resources.pop("cpu")
