@@ -119,11 +119,11 @@ def test_the_folds_at_a_time_are_a_whole_number():
 
 
 def test_the_time_limit_of_a_fold_is_planned_with_the_folds_at_a_time():
-    """6 CPUs hold 6 folds of 1 CPU, which is one round and a part of a second for 8 folds. With 4 at a time
-    there are 2 rounds, and a fold gets the time of one."""
-    strategy = _strategy(num_cpus=6, num_folds_parallel=4, time_limit=600)
-    assert strategy.batches == 2
-    assert strategy._get_fold_time_limit() == pytest.approx(600 / 2 * strategy._fold_time_limit_ratio, rel=0.01)
+    """6 CPUs hold 6 folds of 1 CPU, which is 2 rounds for 12 folds. With 4 at a time there are 3 rounds, and a
+    fold gets the time of one."""
+    strategy = _strategy(num_cpus=6, num_folds_parallel=4, num_jobs=12, time_limit=600)
+    assert strategy.batches == 3
+    assert strategy._get_fold_time_limit() == pytest.approx(600 / 3 * strategy._fold_time_limit_ratio, rel=0.01)
 
 
 def test_cpus_given_per_fold_of_a_gpu_bag_whose_model_needs_no_gpu():
@@ -321,9 +321,10 @@ def test_a_bag_on_a_ray_with_more_cpus_fits_the_planned_folds_at_a_time(tmp_path
     """A Ray that was started with every CPU of the machine, as a user's own `ray.init()` does, has room for all
     four folds of a bag that was given 2 CPUs. The bag still fits two at a time."""
     ray = pytest.importorskip("ray")
+    monkeypatch.delenv("RAY_ADDRESS", raising=False)
     if ray.is_initialized():
         # The test needs a Ray with more CPUs than the bag has and with workers that can import the model, so
-        # it starts its own, as the GPU assignment tests of the tabular package do.
+        # it shuts down one that an earlier test left running and starts its own.
         ray.shutdown()
     # the fold workers import the model's class and pickle the fitted model, so it is in a module they can import
     module_dir = tmp_path / "module"

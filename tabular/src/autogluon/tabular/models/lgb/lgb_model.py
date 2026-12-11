@@ -36,25 +36,33 @@ logger = logging.getLogger(__name__)
 _BIN_SAMPLE_ROWS = 200_000
 _NONZERO_PROBE_ROWS = 1_000
 # A value LightGBM keeps of a sampled row: the value as a double and its row as an int, 12 bytes, in vectors
-# that grow by doubling and so hold up to 1.5 times their content. Measured: 12 to 18 bytes per value.
+# that grow by doubling, where the process still holds the half that was outgrown last. Measured: 12 to 18
+# bytes per value, by where the number of rows falls between two powers of two.
 _BIN_SAMPLE_BYTES_PER_VALUE = (8 + 4) * 1.5
 # What pandas holds per cell of a category column while LightGBM turns the frame into an array, next to the
 # codes of the column: with a missing value the codes become float64 with NaN in its place (`replace`), in
 # a copy, and are written back into the frame. Measured: 24 bytes and the codes at the peak, 8 bytes once
-# the step is over. Without a missing value it is the codes, twice at the peak and once after it.
+# the step is over. Without a missing value it is the codes, three times and a byte at the peak (measured
+# with codes of one, two and four bytes) and once after it.
 _CATEGORY_WITH_MISSING_PEAK_BYTES = 24
 _CATEGORY_WITH_MISSING_HELD_BYTES = 8
-# What a fit holds per row next to the cells of the data: the labels and the row labels of the frames it
-# copies, and in LightGBM the label and the order of the rows in the tree learner. Measured: about 60 bytes.
-_ROW_BYTES = 60
+# The list LightGBM keeps of the levels of each category column: a pointer per level.
+_CATEGORY_LEVEL_BYTES = 8
+# What a fit holds per row next to the cells of the data. Measured on 20 million rows of two columns, in
+# bytes per row: 11 for the dataset of LightGBM (label, row order), 22 while it trains next to the 16 of a
+# tree (below) and 3 for the validation data, so 36 outside a bag. The fit of a fold of a bag holds 52: its
+# label and the row labels of its frames come to 24. Sample weights add 24 more, 8 in LightGBM and 16 for
+# their Series: 76.
+_ROW_BYTES = 80
 # What a fit holds per row for each tree of an iteration (one, or one per class of a multiclass task) while
-# LightGBM trains: the score as a double, the gradient and the hessian as floats, and the predictions made
-# from the scores. Measured: about 20 bytes, which is 6.4 GB for 10 million rows of 30 classes.
-_ROW_BYTES_PER_TREE = 20
+# LightGBM trains: the score as a double, the gradient and the hessian as floats, 16 bytes (measured: 15 to
+# 17 with 30 and 100 classes). A metric that is computed in Python takes a copy of the predictions:
+# measured 20 to 22 bytes.
+_ROW_BYTES_PER_TREE = 24
 
 
 def dataset_construction_bytes(
-    X: DataFrame, max_bin: int = 255, bin_sample_rows: int = _BIN_SAMPLE_ROWS
+    X: DataFrame, max_bin: int | None = 255, bin_sample_rows: int | None = _BIN_SAMPLE_ROWS, rows: int | None = None
 ) -> dict[str, int]:
     """Bytes LightGBM holds for ``X`` while it builds its dataset from it, by what holds them.
 
@@ -80,26 +88,40 @@ def dataset_construction_bytes(
     - ``pandas_held``: what of that is still held while the array is made.
     - ``peak``: the most that is held at one time, which is the largest of the three steps: the codes in
       pandas, the array with what pandas still holds, and the array with the sample and the bins.
+    - ``frame``: the values of these columns as the frame holds them (the codes of a category column, and a
+      sparse column as a dense one), for the copies a fit makes of the frame.
 
     A column that is neither numeric, bool nor category does not reach LightGBM (the model takes these raw
-    types only) and is left out. A column the model drops for another reason, such as a constant one, is
-    counted, which is the safe side.
+    types only) and is left out. A column the model drops for another reason is counted, which is the safe
+    side: a constant one, or one of a nullable or an Arrow dtype, which the feature generators of AutoGluon
+    do not make.
+
+    With `rows`, ``X`` is a sample of the rows of a frame of `rows` rows, and the bytes are those of that
+    frame. A sample does not show that a column has no missing value, and the dtype a feature generator
+    gives a column can follow its values (two values make a bool), so every category column counts as one
+    with a missing value and the array as float64. `max_bin` and `bin_sample_rows` are the parameters of
+    LightGBM, where None is its default.
     """
-    rows = X.shape[0]
+    sampled = rows is not None
+    rows = rows if sampled else X.shape[0]
+    max_bin = 255 if max_bin is None else max_bin
+    bin_sample_rows = _BIN_SAMPLE_ROWS if bin_sample_rows is None else bin_sample_rows
     float64 = np.dtype(np.float64)
-    dtypes = {np.dtype(np.float32)}
-    kept, category, pandas, pandas_held = [], [], 0, 0
+    dtypes = {float64 if sampled else np.dtype(np.float32)}
+    kept, category, pandas, pandas_held, frame, levels = [], [], 0, 0, 0, 0
     for position, dtype in enumerate(X.dtypes):
         if isinstance(dtype, pd.CategoricalDtype):
             codes = X.iloc[:, position].array.codes
-            if codes.size and codes.min() < 0:  # -1 is the code of a missing value
+            if sampled or (codes.size and codes.min() < 0):  # -1 is the code of a missing value
                 dtypes.add(float64)
                 pandas += _CATEGORY_WITH_MISSING_PEAK_BYTES + codes.itemsize
                 pandas_held += _CATEGORY_WITH_MISSING_HELD_BYTES
             else:
                 dtypes.add(codes.dtype)
-                pandas += 2 * codes.itemsize
+                pandas += 3 * codes.itemsize + 1
                 pandas_held += codes.itemsize
+            frame += codes.itemsize
+            levels += len(dtype.categories)
             category.append(len(kept))
             kept.append(position)
             continue
@@ -108,6 +130,7 @@ def dataset_construction_bytes(
         if scalar.kind not in "biuf":
             continue
         dtypes.add(scalar if scalar.itemsize <= 8 else float64)
+        frame += scalar.itemsize
         kept.append(position)
     cells = rows * len(kept)
     bytes_per_bin = 1 if max_bin <= 255 else 2 if max_bin <= 65_535 else 4
@@ -117,8 +140,9 @@ def dataset_construction_bytes(
         "sample": int(
             min(rows, bin_sample_rows) * len(kept) * _nonzero_share(X, kept, category) * _BIN_SAMPLE_BYTES_PER_VALUE
         ),
-        "pandas": rows * pandas,
-        "pandas_held": rows * pandas_held,
+        "pandas": rows * pandas + levels * _CATEGORY_LEVEL_BYTES,
+        "pandas_held": rows * pandas_held + levels * _CATEGORY_LEVEL_BYTES,
+        "frame": rows * frame,
     }
     held["peak"] = max(
         held["pandas"], held["dense"] + held["pandas_held"], held["dense"] + held["bins"] + held["sample"]
@@ -236,8 +260,8 @@ class LGBModel(AbstractModel):
         params = hyperparameters or {}
         held = dataset_construction_bytes(
             X,
-            max_bin=params.get("max_bin", params.get("max_bins", 255)),
-            bin_sample_rows=params.get("bin_construct_sample_cnt", _BIN_SAMPLE_ROWS),
+            max_bin=params.get("max_bin", params.get("max_bins")),
+            bin_sample_rows=params.get("bin_construct_sample_cnt"),
         )
         # Next to what LightGBM holds, the fit holds the frame it was given twice more: the rows of the fit
         # taken from it, and their preprocessed copy.
@@ -262,17 +286,38 @@ class LGBModel(AbstractModel):
         num_classes: int = 1,
         **kwargs,
     ) -> int:
+        """The estimate of a model with a feature generator of its own, which is made before that generator ran.
+
+        Only the shape of the frame the fit will hold is known then, and its cells count with
+        `num_bytes_per_cell`. `X_sample` is what the generator makes of a sample of the rows
+        (`AbstractModel.estimate_memory_usage` passes it). With it the estimate is at least what the fit
+        holds for a frame with the dtypes of the sample and its share of values that are not zero
+        (:func:`dataset_construction_bytes` with `rows`), with one more copy of the frame than a model
+        without a generator holds: the output of the generator.
+        """
         data_mem_usage = num_samples * num_features * num_bytes_per_cell
+        X_sample = kwargs.get("X_sample")
+        if X_sample is None or 0 in X_sample.shape:
+            # the copies of the frame and the bins
+            construction_mem_usage, training_mem_usage = 0, 3 * data_mem_usage + num_samples * num_features
+        else:
+            params = hyperparameters or {}
+            held = dataset_construction_bytes(
+                X_sample,
+                max_bin=params.get("max_bin", params.get("max_bins")),
+                bin_sample_rows=params.get("bin_construct_sample_cnt"),
+                rows=num_samples,
+            )
+            frames = 3 * held["frame"]
+            construction_mem_usage, training_mem_usage = frames + held["peak"], frames + held["bins"]
         return cls._estimate_memory_usage_common(
             num_features=num_features,
             data_mem_usage=data_mem_usage,
             hyperparameters=hyperparameters,
             num_classes=num_classes,
             num_samples=num_samples,
-            # The copies of the frame (the rows of the fit, the output of the feature generator of the model and
-            # its preprocessed copy) and the bins. What LightGBM holds while it builds its dataset follows from
-            # the dtypes and the values of the frame, which are not known here.
-            training_mem_usage=3 * data_mem_usage + num_samples * num_features,
+            construction_mem_usage=construction_mem_usage,
+            training_mem_usage=training_mem_usage,
         )
 
     @classmethod
@@ -292,10 +337,8 @@ class LGBModel(AbstractModel):
         The data term is at least what the fit holds for the data at its two peaks:
 
         - while LightGBM builds its dataset: ``construction_mem_usage``, the cells
-          (:func:`dataset_construction_bytes` and the copies of the frame), and `_ROW_BYTES` per row. The
-          cells are known where the frame is: a model with a feature generator of its own is estimated
-          before that generator ran, from the shape of its output alone
-          (`_estimate_memory_usage_static_lite`), with 0 here.
+          (:func:`dataset_construction_bytes` and the copies of the frame), and `_ROW_BYTES` per row. It is
+          0 where neither the frame nor a sample of it is known (`_estimate_memory_usage_static_lite`).
         - while it trains: ``training_mem_usage``, the cells that are left then (the binned data and the
           copies of the frame), `_ROW_BYTES` per row and `_ROW_BYTES_PER_TREE` per row and tree of an
           iteration. Many rows of few columns and many classes hold more in their rows than in their cells.

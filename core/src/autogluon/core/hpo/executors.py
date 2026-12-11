@@ -33,6 +33,10 @@ class HpoExecutor(ABC):
         self.resources = None
         self.search_space = None
         self._time_limit = None
+        # The trials the memory holds at a time, where the resources of a trial were derived here from the
+        # estimate of the model. The CPUs of a trial are whole, so they alone hold more trials than that
+        # where they do not divide (6 CPUs and memory for 4 trials: 1 CPU per trial, 6 trials).
+        self.max_trials_in_parallel_with_mem: Optional[int] = None
 
     @property
     @abstractmethod
@@ -101,6 +105,7 @@ class HpoExecutor(ABC):
             Any additional parameters being passed to `AbstractModel.hyperparameter_tune()`
             This function will pass these parameters to initialized model to get estimation of memory usage
         """
+        self.max_trials_in_parallel_with_mem = None
         minimum_model_resources = initialized_model.get_minimum_resources(is_gpu_available=(num_gpus > 0))
         minimum_model_num_cpus = minimum_model_resources.get("num_cpus", 1)
         minimum_model_num_gpus = minimum_model_resources.get("num_gpus", 0)
@@ -291,6 +296,9 @@ class HpoExecutor(ABC):
             num_jobs_in_parallel = min(num_jobs_in_parallel, max_models)
         system_num_cpu = ResourceManager.get_cpu_count()
         system_num_gpu = ResourceManager.get_gpu_count()
+        if num_jobs_in_parallel_with_mem != math.inf:
+            jobs_per_trial = k_fold if model_base != initialized_model else 1  # a bagged model fits its folds
+            self.max_trials_in_parallel_with_mem = max(1, int(num_jobs_in_parallel_with_mem // jobs_per_trial))
         if model_base != initialized_model:
             # bagged model
             if num_jobs_in_parallel // k_fold < 1:
@@ -508,6 +516,11 @@ class RayHpoExecutor(HpoExecutor):
         # Disable tensorboard logging to avoid layer warning
         # TODO: remove this when ray tune fix ray tune pass tuple to hyperopt issue
         os.environ["TUNE_DISABLE_AUTO_CALLBACK_LOGGERS"] = "1"
+        if self.max_trials_in_parallel_with_mem is not None:
+            tune_config_kwargs = dict(tune_config_kwargs or {})
+            given = tune_config_kwargs.get("max_concurrent_trials")
+            with_mem = self.max_trials_in_parallel_with_mem
+            tune_config_kwargs["max_concurrent_trials"] = min(given, with_mem) if given else with_mem
         analysis = run(
             trainable=model_trial,
             trainable_args=train_fn_kwargs,

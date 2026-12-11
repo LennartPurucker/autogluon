@@ -269,16 +269,17 @@ def run(
     original_path = os.getcwd()
     save_dir = os.path.normpath(save_dir)
     tune_config_kwargs = dict(tune_config_kwargs or {})
-    trials_at_a_time = ray_tune_adapter.num_parallel_jobs
-    if trials_at_a_time and "max_concurrent_trials" not in tune_config_kwargs:
-        # Tune starts a trial whenever Ray has the resources of one. A Ray that counts more CPUs than this fit
-        # was given (one that was running before the fit) then runs more trials at a time than were planned
-        # for the CPUs and the memory of the fit, so the plan is given to Tune as the limit.
-        trials_at_a_time = max(1, int(trials_at_a_time + 1e-9))
+    # Tune starts a trial whenever Ray has the resources of one. A Ray that counts more CPUs than this fit
+    # was given (one that was running before the fit) then runs more trials at a time than were planned for
+    # the CPUs and GPUs of the fit, so the plan is given to Tune as a limit. A limit of the caller holds next
+    # to it (`RayHpoExecutor` gives the trials the memory holds): the lower one counts.
+    limits = [ray_tune_adapter.num_parallel_jobs, tune_config_kwargs.pop("max_concurrent_trials", None)]
+    limits = [limit for limit in limits if limit]
+    if limits:
+        trials_at_a_time = max(1, int(min(limits) + 1e-9))
         if isinstance(searcher, BasicVariantGenerator):
             # Tune applies `max_concurrent_trials` to a `Searcher` only; this one has a limit of its own.
-            if not searcher.max_concurrent:
-                searcher.max_concurrent = trials_at_a_time
+            searcher.max_concurrent = min(searcher.max_concurrent or trials_at_a_time, trials_at_a_time)
         else:
             tune_config_kwargs["max_concurrent_trials"] = trials_at_a_time
     if run_config_kwargs is None:

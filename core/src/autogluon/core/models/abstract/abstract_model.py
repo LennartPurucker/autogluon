@@ -3011,6 +3011,15 @@ class AbstractModel(ModelBase, Tunable):
         y,
         feature_generator: AbstractFeatureGenerator,
     ) -> FeatureMetadata:
+        return self._sample_after_preprocessing_cheap(X=X, y=y, feature_generator=feature_generator)[1]
+
+    def _sample_after_preprocessing_cheap(
+        self,
+        X: pd.DataFrame,
+        y,
+        feature_generator: AbstractFeatureGenerator,
+    ) -> tuple[pd.DataFrame, FeatureMetadata]:
+        """Fits `feature_generator` on up to 1,000 rows of `X`: what it makes of them, and its feature metadata."""
         sample_size = 1000
         from autogluon.core.utils.utils import generate_train_test_split
 
@@ -3025,14 +3034,13 @@ class AbstractModel(ModelBase, Tunable):
             X_sample = X
             y_sample = y
 
-        _ = feature_generator.fit_transform(
+        X_sample = feature_generator.fit_transform(
             X=X_sample,
             y=y_sample,
             feature_metadata_in=self._feature_metadata,
             problem_type=self.problem_type,
         )
-        new_feature_metadata = feature_generator.feature_metadata
-        return new_feature_metadata
+        return X_sample, feature_generator.feature_metadata
 
     def estimate_memory_usage(self, X: pd.DataFrame, **kwargs) -> int:
         """
@@ -3053,7 +3061,7 @@ class AbstractModel(ModelBase, Tunable):
         if feature_generator is not None:
             if self.can_estimate_memory_usage_static_lite():
                 # TODO: Can be faster if can calculate new_feature_metadata w/o fitting feature generator
-                new_feature_metadata = self._estimate_dtypes_after_preprocessing_cheap(
+                X_sample, new_feature_metadata = self._sample_after_preprocessing_cheap(
                     X=X,
                     y=kwargs["y"],
                     feature_generator=feature_generator,
@@ -3065,6 +3073,7 @@ class AbstractModel(ModelBase, Tunable):
                     hyperparameters=hyperparameters,
                     problem_type=self.problem_type,
                     num_classes=self.num_classes,
+                    X_sample=X_sample,  # the dtypes and values the model will see, for an estimate that reads them
                 )
                 self._memory_usage_estimate = memory_usage_estimate
                 return memory_usage_estimate
