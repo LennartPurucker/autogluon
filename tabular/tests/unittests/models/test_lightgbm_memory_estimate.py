@@ -970,6 +970,7 @@ def test_an_initialized_model_estimates_with_where_its_metric_is_computed(
     assert model._estimate_memory_usage_static_kwargs() == {
         "metric_in_python": in_python,
         "metric_on_fit_rows": curves,
+        "num_quantile_levels": 0,
     }
     seen = {}
     name = "_estimate_memory_usage_static_lite" if generator else "_estimate_memory_usage_static"
@@ -984,6 +985,7 @@ def test_an_initialized_model_estimates_with_where_its_metric_is_computed(
     assert seen["metric_in_python"] is in_python and seen["num_classes"] == 30
     assert seen["metric_on_fit_rows"] is curves
     per_tree = ROW_PER_TREE_IN_PYTHON if curves else ROW_PER_TREE if in_python else ROW_PER_TREE_OF_LIGHTGBM
+    assert seen.pop("num_quantile_levels") == 0
     seen.pop("metric_in_python"), seen.pop("metric_on_fit_rows")
     # a static call that knows neither counts a metric in Python on the validation rows
     assert static(LGBModel, **seen) - estimate == rows * 30 * (ROW_PER_TREE - per_tree)
@@ -1001,6 +1003,54 @@ def test_a_model_without_a_metric_of_lightgbm_for_its_problem_counts_the_metric_
         model = LGBModel(path=str(tmp_path), name="m", problem_type=problem_type, eval_metric=eval_metric)
         model.initialize(X=X, y=y)
         assert model._metric_in_python() is in_python, (problem_type, eval_metric)
+
+
+@pytest.mark.parametrize("generator", [{}, GENERATOR], ids=["frame", "sample"])
+def test_a_fit_for_quantiles_holds_more_per_row_with_more_levels(tmp_path, monkeypatch, generator):
+    """One booster per level trains on the same datasets. Measured on 2 million rows of 5 uint8 columns in a
+    fold of a bag with sample weights: 104 bytes per row for a regression, 132 for one level, 148 for 3, 157
+    for 9 and 172 for 19. The model passes the number of its levels on."""
+    assert (lgb_model._ROW_BYTES_QUANTILE, lgb_model._ROW_BYTES_PER_QUANTILE_LEVEL) == (32, 4)
+    fit, val = 100_000, 20_000
+    for levels in [1, 3, 19]:
+        more = (32 + 4 * levels) * (fit + val)
+        assert _rows_only(num_samples=fit, num_samples_val=val, num_quantile_levels=levels) - (
+            _rows_only(num_samples=fit, num_samples_val=val)
+        ) == (more)
+    assert _rows_only(num_samples=fit, num_quantile_levels=0) == _rows_only(num_samples=fit)
+    X = pd.DataFrame((np.arange(fit * 2).reshape(fit, 2) % 3 + 1).astype("uint8"), columns=["a", "b"])
+    y = pd.Series(np.linspace(0, 1, fit))
+    regression = LGBModel(path=str(tmp_path / "r"), name="r", problem_type="regression", hyperparameters=generator)
+    regression.initialize(X=X, y=y)
+    assert regression._estimate_memory_usage_static_kwargs()["num_quantile_levels"] == 0
+    estimates = {0: regression.estimate_memory_usage(X=X, y=y)}
+    for levels in [1, 3, 19]:
+        hyperparameters = {"ag.quantile_levels": [round(q, 3) for q in np.linspace(0.05, 0.95, levels)], **generator}
+        model = LGBModel(
+            path=str(tmp_path / str(levels)),
+            name="q",
+            problem_type="quantile",
+            eval_metric="pinball_loss",
+            hyperparameters=hyperparameters,
+        )
+        model.initialize(X=X, y=y)
+        assert model._estimate_memory_usage_static_kwargs() == {
+            "metric_in_python": False,
+            "metric_on_fit_rows": False,
+            "num_quantile_levels": levels,
+        }
+        estimates[levels] = model.estimate_memory_usage(X=X, y=y)
+        assert estimates[levels] - estimates[0] == fit * (32 + 4 * levels)
+    # a static call without the levels is the one of a regression
+    for static in [
+        lambda **kwargs: LGBModel._estimate_memory_usage_static(X=X, **kwargs),
+        lambda **kwargs: LGBModel._estimate_memory_usage_static_lite(num_samples=fit, num_features=2, **kwargs),
+        lambda **kwargs: LGBModel._estimate_memory_usage_static_lite(
+            num_samples=fit, num_features=2, X_sample=X.iloc[:ROWS], **kwargs
+        ),
+    ]:
+        assert static(problem_type="quantile") == static(num_quantile_levels=None) == static()
+        assert static(num_quantile_levels=9) - static() == fit * (32 + 4 * 9)
 
 
 def test_the_core_passes_nothing_for_a_model_that_names_nothing():

@@ -68,6 +68,11 @@ _ROW_BYTES_PER_TREE_PYTHON_METRIC = 44
 # What a row holds per tree where the metric is computed on it in Python: a validation row, or any row
 # with learning curves (61 measured, see above).
 _ROW_BYTES_PER_TREE_PYTHON_METRIC_ROW = 64
+# What a fit for quantiles holds per row beyond a regression fit. It trains one booster per level on the same
+# datasets, and what one booster frees is not all free for the next one. Measured on 2 million rows with 1
+# to 39 levels: 8 to 68 bytes per row, and 28 to 68 with sample weights (1 to 19 levels).
+_ROW_BYTES_QUANTILE = 32
+_ROW_BYTES_PER_QUANTILE_LEVEL = 4
 # What LightGBM keeps per cell for the linear models of `linear_tree`: the value as a float.
 _RAW_BYTES_PER_VALUE = 4
 # Frames of the size of the frame a model generator is given that a fit holds while the generator runs:
@@ -339,6 +344,7 @@ class LGBModel(AbstractModel):
             "metric_in_python": self._metric_in_python(),
             # the metrics of the learning curves are computed on the rows of the fit too
             "metric_on_fit_rows": bool(self._get_ag_params().get("generate_curves", False)),
+            "num_quantile_levels": len(self.quantile_levels or []) if self.problem_type == QUANTILE else 0,
         }
 
     def _get_stopping_metric_internal(self):
@@ -399,6 +405,7 @@ class LGBModel(AbstractModel):
             **cls._cell_terms(held, frames, val_share),
             metric_in_python=kwargs.get("metric_in_python", True),
             metric_on_fit_rows=kwargs.get("metric_on_fit_rows", False),
+            num_quantile_levels=kwargs.get("num_quantile_levels") or 0,
         )
 
     @staticmethod
@@ -493,6 +500,7 @@ class LGBModel(AbstractModel):
             **terms,
             metric_in_python=kwargs.get("metric_in_python", True),
             metric_on_fit_rows=kwargs.get("metric_on_fit_rows", False),
+            num_quantile_levels=kwargs.get("num_quantile_levels") or 0,
         )
 
     @classmethod
@@ -508,6 +516,7 @@ class LGBModel(AbstractModel):
         metric_in_python: bool = True,
         num_samples_val: int = 0,
         metric_on_fit_rows: bool = False,
+        num_quantile_levels: int = 0,
     ) -> int:
         """
         Utility method to avoid code duplication
@@ -529,6 +538,10 @@ class LGBModel(AbstractModel):
         ``num_samples_val`` the validation rows are taken to be among ``num_samples``, as for a bag, and to
         be no more than the others: every row counts `_ROW_BYTES_PER_TREE_PYTHON_METRIC`. With learning
         curves the metrics are computed on the rows of the fit too (``metric_on_fit_rows``).
+
+        A fit for quantiles holds `_ROW_BYTES_QUANTILE` more per row and `_ROW_BYTES_PER_QUANTILE_LEVEL`
+        per row and level (``num_quantile_levels``, which the estimate of an initialized model passes; a
+        call without it is estimated as a regression).
         """
         if hyperparameters is None:
             hyperparameters = {}
@@ -540,6 +553,10 @@ class LGBModel(AbstractModel):
         )  # TODO: Extremely crude approximation, can be vastly improved
         n_trees_per_estimator = num_classes if num_classes > 2 else 1
         row_mem_usage = (num_samples + num_samples_val) * _ROW_BYTES
+        if num_quantile_levels:
+            row_mem_usage += (num_samples + num_samples_val) * (
+                _ROW_BYTES_QUANTILE + _ROW_BYTES_PER_QUANTILE_LEVEL * num_quantile_levels
+            )
         if not metric_in_python:
             row_mem_usage_per_tree = (num_samples + num_samples_val) * _ROW_BYTES_PER_TREE
         elif metric_on_fit_rows:
