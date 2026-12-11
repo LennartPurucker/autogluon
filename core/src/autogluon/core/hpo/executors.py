@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any, Callable, Dict, Optional, Tuple, Union
 import pandas as pd
 
 from autogluon.common import space
+from autogluon.common.utils.distribute_utils import DistributedContext
 from autogluon.common.utils.resource_utils import ResourceManager
 
 from ..scheduler.scheduler_factory import scheduler_factory
@@ -33,6 +34,12 @@ class HpoExecutor(ABC):
         self.resources = None
         self.search_space = None
         self._time_limit = None
+        # The trials the memory holds at a time, where the resources of a trial were derived here from the
+        # estimate of the model. The CPUs of a trial are whole, so they alone hold more trials than that
+        # where they do not divide (6 CPUs and memory for 4 trials: 1 CPU per trial, 6 trials). None where
+        # the user gave the resources of a trial or of a fold, and on a cluster, where the memory read here
+        # is the one of this node.
+        self.max_trials_in_parallel_with_mem: Optional[int] = None
 
     @property
     @abstractmethod
@@ -234,6 +241,8 @@ class HpoExecutor(ABC):
 
                 cpu_per_trial = user_specified_fold_num_cpus * num_folds_in_parallel
                 gpu_per_trial = user_specified_fold_num_gpus * num_folds_in_parallel
+                # the trials the memory holds were counted for a trial that fits all of its folds at a time
+                self.max_trials_in_parallel_with_mem = None
 
                 # Custom backend should set its total resource to be resources_per_trial
                 self.hyperparameter_tune_kwargs["resources_per_trial"] = {
@@ -291,6 +300,11 @@ class HpoExecutor(ABC):
             num_jobs_in_parallel = min(num_jobs_in_parallel, max_models)
         system_num_cpu = ResourceManager.get_cpu_count()
         system_num_gpu = ResourceManager.get_gpu_count()
+        # counted again with every plan: the resources of a trial that are kept from an earlier call keep it
+        self.max_trials_in_parallel_with_mem = None
+        if num_jobs_in_parallel_with_mem != math.inf and not DistributedContext.is_distributed_mode():
+            jobs_per_trial = k_fold if model_base != initialized_model else 1  # a bagged model fits its folds
+            self.max_trials_in_parallel_with_mem = max(1, int(num_jobs_in_parallel_with_mem // jobs_per_trial))
         if model_base != initialized_model:
             # bagged model
             if num_jobs_in_parallel // k_fold < 1:
@@ -508,6 +522,11 @@ class RayHpoExecutor(HpoExecutor):
         # Disable tensorboard logging to avoid layer warning
         # TODO: remove this when ray tune fix ray tune pass tuple to hyperopt issue
         os.environ["TUNE_DISABLE_AUTO_CALLBACK_LOGGERS"] = "1"
+        if self.max_trials_in_parallel_with_mem is not None:
+            tune_config_kwargs = dict(tune_config_kwargs or {})
+            given = tune_config_kwargs.get("max_concurrent_trials")
+            with_mem = self.max_trials_in_parallel_with_mem
+            tune_config_kwargs["max_concurrent_trials"] = min(given, with_mem) if given else with_mem
         analysis = run(
             trainable=model_trial,
             trainable_args=train_fn_kwargs,

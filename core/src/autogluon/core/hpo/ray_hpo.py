@@ -15,7 +15,7 @@ import ray
 from ray import air, tune
 from ray.tune import ExperimentAnalysis, PlacementGroupFactory
 from ray.tune.schedulers import TrialScheduler
-from ray.tune.search import SearchAlgorithm, Searcher
+from ray.tune.search import BasicVariantGenerator, SearchAlgorithm, Searcher
 from ray.tune.search.sample import Domain
 
 from autogluon.common.utils.resource_utils import ResourceManager
@@ -268,32 +268,56 @@ def run(
 
     original_path = os.getcwd()
     save_dir = os.path.normpath(save_dir)
-    if tune_config_kwargs is None:
-        tune_config_kwargs = dict()
+    tune_config_kwargs = dict(tune_config_kwargs or {})
+    # Tune starts a trial whenever Ray has the resources of one. A Ray that counts more CPUs than this fit
+    # was given (one that was running before the fit) then runs more trials at a time than were planned for
+    # the CPUs and GPUs of the fit, so the plan is given to Tune as a limit. A limit of the caller holds next
+    # to it (`RayHpoExecutor` gives the trials the memory holds): the lower one counts.
+    given = tune_config_kwargs.pop("max_concurrent_trials", None)
+    if given and given < 1:  # as Tune does, which does not get the limit below with the random searcher
+        raise ValueError(f"max_concurrent_trials must be greater or equal than 1, got {given}.")
+    limits = [limit for limit in (ray_tune_adapter.num_parallel_jobs, given) if limit]
+    searcher_limit_before = None
+    if limits:
+        trials_at_a_time = max(1, int(min(limits) + 1e-9))
+        if isinstance(searcher, BasicVariantGenerator):
+            # Tune applies `max_concurrent_trials` to a `Searcher` only; this one has a limit of its own. It is
+            # set for this run and put back after it, since the object can be the caller's.
+            searcher_limit_before = (searcher.max_concurrent,)
+            searcher.max_concurrent = min(searcher.max_concurrent or trials_at_a_time, trials_at_a_time)
+        else:
+            tune_config_kwargs["max_concurrent_trials"] = trials_at_a_time
     if run_config_kwargs is None:
         run_config_kwargs = dict()
 
     # storage_path needs to be an absolute path starting in Ray 2.7+
     #  https://github.com/ultralytics/ultralytics/issues/4980#issuecomment-1741684208
     storage_path = str(Path(os.path.dirname(save_dir)).resolve())
-    tuner = tune.Tuner(
-        tune.with_resources(tune.with_parameters(trainable, **trainable_args), resources_per_trial),
-        param_space=search_space,
-        tune_config=tune.TuneConfig(
-            num_samples=num_samples,
-            search_alg=searcher,
-            scheduler=scheduler,
-            metric=metric,
-            mode=mode,
-            time_budget_s=time_budget_s,
-            **tune_config_kwargs,
-        ),
-        run_config=air.RunConfig(
-            name=os.path.basename(save_dir), storage_path=storage_path, verbose=verbose, **run_config_kwargs
-        ),
-        _tuner_kwargs={"trial_name_creator": _trial_name_creator, "trial_dirname_creator": _trial_dirname_creator},
-    )
-    results = tuner.fit()
+    try:
+        tuner = tune.Tuner(
+            tune.with_resources(tune.with_parameters(trainable, **trainable_args), resources_per_trial),
+            param_space=search_space,
+            tune_config=tune.TuneConfig(
+                num_samples=num_samples,
+                search_alg=searcher,
+                scheduler=scheduler,
+                metric=metric,
+                mode=mode,
+                time_budget_s=time_budget_s,
+                **tune_config_kwargs,
+            ),
+            run_config=air.RunConfig(
+                name=os.path.basename(save_dir), storage_path=storage_path, verbose=verbose, **run_config_kwargs
+            ),
+            _tuner_kwargs={
+                "trial_name_creator": _trial_name_creator,
+                "trial_dirname_creator": _trial_dirname_creator,
+            },
+        )
+        results = tuner.fit()
+    finally:
+        if searcher_limit_before is not None:
+            searcher.max_concurrent = searcher_limit_before[0]
 
     os.chdir(original_path)  # go back to the original directory to avoid relative path being broken
     return results._experiment_analysis
