@@ -3077,6 +3077,8 @@ class AbstractModel(ModelBase, Tunable):
                     # reads the dtypes and the values the model will see
                     X_sample=X_sample,
                     dtypes_before=X.dtypes,
+                    # the rows of the frames a fit holds next to its data, which the generator transforms too
+                    num_samples_val=sum(len(kwargs[k]) for k in ("X_val", "X_test") if kwargs.get(k) is not None),
                     **self._estimate_memory_usage_static_kwargs(),
                 )
                 self._memory_usage_estimate = memory_usage_estimate
