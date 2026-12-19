@@ -762,7 +762,96 @@ class AbstractModel(ModelBase, Tunable):
     def _preprocess_align_features(self, X: pd.DataFrame, **kwargs):
         if not self._is_features_in_same_as_ex:
             X = X[self._features_internal_to_align]
-        return X
+        return self._keep_top_features(X)
+
+    def _keep_top_features(self, X: pd.DataFrame) -> pd.DataFrame:
+        """`X` on the features `ag.keep_top_features` keeps.
+
+        They are picked on the train rows of the fit (the first frame with as many rows as the labels `fit` was
+        given), and every later frame keeps them. The feature metadata then names the kept features only.
+        """
+        n_keep = self.params_aux.get("keep_top_features", None) if self.params_aux else None
+        y = getattr(self, "_fit_y_for_feature_cap", None)
+        if getattr(self, "_kept_features", None) is None and n_keep is not None and y is not None:
+            if X.shape[1] > n_keep and len(X) == len(y):
+                from ...utils.data_reduction import top_features_by_f_score
+
+                classification = self.problem_type in (BINARY, MULTICLASS)
+                self._kept_features = top_features_by_f_score(X, y, n_keep, classification=classification)
+                self._feature_metadata = self._feature_metadata.keep_features(self._kept_features)
+                logger.log(15, f"\t{self.name}: kept {n_keep} of {X.shape[1]} features (ag.keep_top_features)")
+        kept = getattr(self, "_kept_features", None)
+        return X if kept is None else X[kept]
+
+    def _features_for_estimate(self, X: pd.DataFrame) -> pd.DataFrame:
+        """`X` on as many features as `ag.keep_top_features` keeps: the kept ones once a fit picked them."""
+        kept = getattr(self, "_kept_features", None)
+        if kept is not None:
+            return X[[feature for feature in kept if feature in X.columns]]
+        n_keep = self.params_aux.get("keep_top_features", None) if self.params_aux else None
+        return X if n_keep is None or X.shape[1] <= n_keep else X.iloc[:, :n_keep]
+
+    @staticmethod
+    def _features_for_estimate_static(X: pd.DataFrame, hyperparameters: dict | None) -> pd.DataFrame:
+        """`X` on as many features as `ag.keep_top_features` in `hyperparameters` keeps, for a static estimate."""
+        hyperparameters = hyperparameters or {}
+        n_keep = hyperparameters.get("ag.keep_top_features", None)
+        if n_keep is None:
+            n_keep = (hyperparameters.get("ag_args_fit", None) or {}).get("keep_top_features", None)
+        return X if n_keep is None or X.shape[1] <= n_keep else X.iloc[:, :n_keep]
+
+    #: Whether the model's `_fit` takes `groups`: the group of each train row (a `pd.Series`). A bag fitted with
+    #: `groups` passes the groups of its train rows to the `fit` of each fold, which samples whole groups with
+    #: `ag.subsample_rows` and hands them on to `_fit` only for such a model, so one that samples rows inside its
+    #: fit can keep groups whole too (`_subsample_rows`).
+    uses_groups: bool = False
+
+    def _subsample_fit_rows(self, kwargs: dict, groups=None) -> tuple[dict, pd.Series | None]:
+        """The fit arguments on the train rows `ag.subsample_rows` and `ag.subsample_cells` keep, and their groups.
+
+        The sample keeps whole groups when the fit got `groups`, else each class's share, and is seeded by the
+        model's random seed. The cells count the features `ag.keep_top_features` keeps. Validation rows are not
+        sampled.
+        """
+        aux = self.params_aux or {}
+        max_rows, max_cells = aux.get("subsample_rows", None), aux.get("subsample_cells", None)
+        X = kwargs.get("X")
+        if X is None or (max_rows is None and max_cells is None):
+            return kwargs, groups
+        n_features = X.shape[1]
+        if aux.get("keep_top_features", None) is not None:
+            n_features = min(n_features, aux["keep_top_features"])
+        n_keep = len(X) if max_rows is None else max_rows
+        if max_cells is not None:
+            n_keep = min(n_keep, max(1, max_cells // max(1, n_features)))
+        if n_keep >= len(X):
+            return kwargs, groups
+        seed = self.random_seed if isinstance(self.random_seed, int) else 0
+        rows = self._subsample_positions(len(X), n_keep, y=kwargs["y"], groups=groups, random_state=seed)
+        logger.log(15, f"\t{self.name}: fit on {len(rows)} of {len(X)} rows (ag.subsample_rows, ag.subsample_cells)")
+        kwargs = dict(kwargs, X=X.iloc[rows], y=kwargs["y"].iloc[rows])
+        if kwargs.get("sample_weight", None) is not None:
+            kwargs["sample_weight"] = np.asarray(kwargs["sample_weight"])[rows]
+        return kwargs, None if groups is None else pd.Series(groups).iloc[rows]
+
+    def _subsample_positions(self, n_rows: int, n_keep: int, *, y, groups=None, random_state: int = 0):
+        from ...utils.data_reduction import subsample_positions
+
+        classification = self.problem_type in (BINARY, MULTICLASS)
+        return subsample_positions(
+            n_rows, n_keep, y=y, groups=groups, classification=classification, random_state=random_state
+        )
+
+    def _subsample_rows(
+        self, X: pd.DataFrame, y: pd.Series, n_rows: int, *, groups=None, random_state: int = 0
+    ) -> tuple[pd.DataFrame, pd.Series]:
+        """At most `n_rows` rows of `X` and `y`, for a model that has to sample inside its fit.
+
+        With `groups` (one per row) whole groups are kept, else a classification task keeps each class's share.
+        A model gets the groups of its fold from a bag when it declares `uses_groups = True`.
+        """
+        rows = self._subsample_positions(len(X), n_rows, y=y, groups=groups, random_state=random_state)
+        return X.iloc[rows], y.iloc[rows]
 
     # TODO: support preprocessing methods that require y_train
     def _preprocess_model_specific(self, X: pd.DataFrame, **kwargs) -> pd.DataFrame:
@@ -1480,12 +1569,16 @@ class AbstractModel(ModelBase, Tunable):
             Any additional fit arguments a model supports.
         """
         time_start = time.time()
+        groups = kwargs.pop("groups", None)
         # A fold model fit in a worker process starts from default settings there.
         self._apply_settings_snapshots()
         kwargs = self.initialize(
             **kwargs
         )  # FIXME: This might have to go before self._preprocess_fit_args, but then time_limit might be incorrect in **kwargs init to initialize
         kwargs = self._preprocess_fit_args(**kwargs)
+        kwargs, groups = self._subsample_fit_rows(kwargs, groups=groups)
+        if groups is not None and self.uses_groups:
+            kwargs["groups"] = groups
 
         self._register_fit_metadata(**kwargs)
         self.validate_fit_resources(**kwargs)
@@ -1537,6 +1630,8 @@ class AbstractModel(ModelBase, Tunable):
                 if reset_torch_cudnn_deterministic:
                     torch_cudnn_deterministic_og = torch.backends.cudnn.deterministic
         features_in = list(self.features) if self.features is not None else None
+        # the labels `ag.keep_top_features` ranks the features against (`_keep_top_features`); not kept after fit
+        self._fit_y_for_feature_cap, self._kept_features = kwargs.get("y"), None
         try:
             out = self._fit(**kwargs)
             if out is None:
@@ -1545,6 +1640,7 @@ class AbstractModel(ModelBase, Tunable):
             out = out._post_fit(**kwargs)
         finally:
             # Always executed even if _fit or _post_fit raise
+            self._fit_y_for_feature_cap = None
             if (torch_threads_og is not None) or (torch_cudnn_deterministic_og is not None):
                 try:
                     import torch
@@ -1646,6 +1742,8 @@ class AbstractModel(ModelBase, Tunable):
                 )
         if max_rows is not None:
             n_rows = X.shape[0]
+            if params_aux_dict.get("subsample_rows", None) is not None:
+                n_rows = min(n_rows, params_aux_dict["subsample_rows"])
             if n_rows > max_rows:
                 raise ConstraintViolationError(
                     f"ag.max_rows={max_rows} for model '{self.name}', but found {n_rows} rows.",
@@ -1693,6 +1791,10 @@ class AbstractModel(ModelBase, Tunable):
                     else:
                         n_features = len(new_feature_metadata.get_features())
 
+            n_keep = params_aux_dict.get("keep_top_features", None)
+            if n_keep is not None:
+                n_features = min(n_features, n_keep)
+
             if min_features is not None and n_features < min_features:
                 raise ConstraintViolationError(
                     f"ag.min_features={min_features} for model '{self.name}', but found {n_features} features.",
@@ -1704,7 +1806,12 @@ class AbstractModel(ModelBase, Tunable):
                     reason=f"ag.max_features={max_features}, but the data has {n_features} features",
                 )
             if min_cells is not None or max_cells is not None:
-                n_cells = X.shape[0] * n_features
+                n_rows = X.shape[0]
+                if params_aux_dict.get("subsample_rows", None) is not None:
+                    n_rows = min(n_rows, params_aux_dict["subsample_rows"])
+                n_cells = n_rows * n_features
+                if params_aux_dict.get("subsample_cells", None) is not None:
+                    n_cells = min(n_cells, params_aux_dict["subsample_cells"])
                 shape = f"{X.shape[0]} rows x {n_features} features"
                 if min_cells is not None and n_cells < min_cells:
                     raise ConstraintViolationError(
@@ -3048,6 +3155,7 @@ class AbstractModel(ModelBase, Tunable):
         int: estimated peak memory usage in bytes during training
         """
         assert self.is_initialized(), "Only estimate memory usage after the model is initialized."
+        X = self._features_for_estimate(X)
 
         feature_generator = self.get_preprocessor()
         if feature_generator is not None:
@@ -3143,6 +3251,7 @@ class AbstractModel(ModelBase, Tunable):
             num_classes = cls._infer_num_classes(y=y, problem_type=problem_type)
         if hyperparameters is None:
             hyperparameters = {}
+        X = cls._features_for_estimate_static(X, hyperparameters)
         hyperparameters = cls._get_model_params_static(
             hyperparameters=hyperparameters, convert_search_spaces_to_default=True
         )
@@ -3185,6 +3294,7 @@ class AbstractModel(ModelBase, Tunable):
         int | None: estimated peak VRAM usage in bytes during training, or None if the model defines no estimate
         """
         assert self.is_initialized(), "Only estimate GPU memory usage after the model is initialized."
+        X = self._features_for_estimate(X)
         gpu_memory_usage_estimate = self._estimate_gpu_memory_usage(X=X, **kwargs)
         self._gpu_memory_usage_estimate = gpu_memory_usage_estimate
         return gpu_memory_usage_estimate
@@ -3241,6 +3351,7 @@ class AbstractModel(ModelBase, Tunable):
             num_classes = cls._infer_num_classes(y=y, problem_type=problem_type)
         if hyperparameters is None:
             hyperparameters = {}
+        X = cls._features_for_estimate_static(X, hyperparameters)
         hyperparameters = cls._get_model_params_static(
             hyperparameters=hyperparameters, convert_search_spaces_to_default=True
         )
@@ -3336,6 +3447,7 @@ class AbstractModel(ModelBase, Tunable):
             num_classes = cls._infer_num_classes(y=y, problem_type=problem_type)
         if hyperparameters is None:
             hyperparameters = {}
+        X = cls._features_for_estimate_static(X, hyperparameters)
         hyperparameters = cls._get_model_params_static(
             hyperparameters=hyperparameters, convert_search_spaces_to_default=True
         )
@@ -4165,6 +4277,16 @@ class AbstractModel(ModelBase, Tunable):
         ignore_constraints: bool
             If True, ignores the values of `min_rows`, `max_rows`, `min_features`, `max_features`,
             `min_cells`, `max_cells`, `max_classes` and `problem_types`.
+        keep_top_features: int
+            If specified, a fit on more features keeps that many of the highest univariate F-score
+            (see `_keep_top_features`); unlike `max_features`, the model is fit instead of skipped.
+        subsample_rows: int
+            If specified, a fit on more train rows fits on a sample of that many (whole groups when the fit gets
+            `groups`, else each class's share; see `_subsample_fit_rows`); unlike `max_rows`, the model is fit
+            instead of skipped.
+        subsample_cells: int
+            If specified, a fit on more train cells (rows x kept features) fits on a sample of the rows within
+            them; unlike `max_cells`, the model is fit instead of skipped.
         max_batch_size: int
             If specified, predictions on more than `max_batch_size` rows are computed in chunks of at most
             `max_batch_size` rows each (see `_predict_proba_batch`), bounding prediction-time memory usage.
@@ -4182,6 +4304,9 @@ class AbstractModel(ModelBase, Tunable):
             "max_classes",
             "problem_types",
             "ignore_constraints",
+            "keep_top_features",
+            "subsample_rows",
+            "subsample_cells",
             "max_batch_size",
             "drop_unique",
             "model_specific_feature_generator_kwargs",
@@ -4191,7 +4316,12 @@ class AbstractModel(ModelBase, Tunable):
 
     @property
     def _features(self) -> list[str]:
-        return self._features_internal
+        """The features the model fits on: without the ones `ag.keep_top_features` dropped once a fit picked them."""
+        kept = getattr(self, "_kept_features", None)
+        if self._features_internal is None or kept is None:
+            return self._features_internal
+        kept = set(kept)
+        return [feature for feature in self._features_internal if feature in kept]
 
     def _get_model_base(self):
         return self
